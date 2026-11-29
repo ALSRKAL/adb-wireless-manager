@@ -2768,7 +2768,7 @@ class MenuLayoutTests(unittest.TestCase):
         self.assertEqual([i[0] for i in connect],
                          ["reconnect_all", "add_device", "disconnect_all"])
         self.assertEqual([i[0] for i in connect[1][2]],
-                         ["usb_connect", "pair_code", "pair_qr"])
+                         ["pair_qr", "pair_code", "usb_connect"])
         self.assertEqual(secs[-1][1][0][0], "quit")
 
     def test_hdmi_entry_only_on_linux(self):
@@ -2985,6 +2985,35 @@ mdns_connect_for_host "" {_shq(rows)} || echo NONE
         self.assertIn('conn=$(mdns_connect_for_host "$host")',
                       _read("scripts", "adbconnect.sh"))
 
+    def test_cli_qr_pairing_helpers(self):
+        rows = ("\tawm-ABC123._adb-tls-pairing._tcp\t192.168.0.50:39999\n"
+                "\tawm-OTHER1._adb-tls-pairing._tcp\t192.168.0.4:40000\n"
+                "awm-TAB999\t_adb-tls-pairing._tcp\t10.0.0.9:41000\n")
+        script = sh_functions("qr_pair_payload", "qr_random",
+                              "pairing_service_for_name") + f"""
+qr_pair_payload awm-ABC123 PW12345X; echo
+pairing_service_for_name awm-ABC123 {_shq(rows)}
+pairing_service_for_name awm-TAB999 {_shq(rows)}
+pairing_service_for_name awm-ABC12 {_shq(rows)} || echo NONE
+pairing_service_for_name "" {_shq(rows)} || echo NONE
+r=$(qr_random 8); [[ "$r" =~ ^[A-Z0-9]{{8}}$ ]] && echo RANDOM_OK
+"""
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), [
+            "WIFI:T:ADB;S:awm-ABC123;P:PW12345X;;", "192.168.0.50:39999",
+            "10.0.0.9:41000", "NONE", "NONE", "RANDOM_OK"])
+
+    def test_cli_pairing_saves_and_resumes_the_phone(self):
+        src = sh_functions("pair_connect_host", "action_pair",
+                           "action_pair_qr")
+        body = sh_functions("pair_connect_host")
+        self.assertIn("cache_put", body)
+        self.assertIn("suspend_del", body)
+        self.assertIn('pair_connect_host "${target%:*}"', src)
+        self.assertIn('pair_connect_host "${svc%:*}"', src)
+        self.assertIn("qr|pair-qr)", _read("scripts", "adbconnect.sh"))
+
     def test_newest_release_tag(self):
         script = sh_functions("newest_release_tag") + r"""
 printf '%s\n' v13.0.9 v13.0.10 v14.0.1 v9.9.9 latest v15.0.0-rc1 \
@@ -3184,6 +3213,11 @@ class PairingRegressionTests(unittest.TestCase):
         os.close(fd)
         self._cache = adbtray.CACHE_FILE
         adbtray.CACHE_FILE = self.cache
+        # pairing clears a pause: never touch the user's real pause list
+        fd, self.paused = tempfile.mkstemp(suffix=".tsv")
+        os.close(fd)
+        self._paused = adbtray.SUSPENDED_FILE
+        adbtray.SUSPENDED_FILE = self.paused
         self._tray = adbtray._tray_ref
         adbtray._tray_ref = None
         self._lang = adbtray.S.data.get("lang")
@@ -3191,10 +3225,12 @@ class PairingRegressionTests(unittest.TestCase):
 
     def tearDown(self):
         adbtray.CACHE_FILE = self._cache
+        adbtray.SUSPENDED_FILE = self._paused
         adbtray._tray_ref = self._tray
         adbtray.S.data["lang"] = self._lang
-        if os.path.exists(self.cache):
-            os.unlink(self.cache)
+        for f in (self.cache, self.paused):
+            if os.path.exists(f):
+                os.unlink(f)
 
     def fake_sh(self, cmd, timeout=10):
         self.calls.append(list(cmd))
@@ -3233,6 +3269,35 @@ class PairingRegressionTests(unittest.TestCase):
         self.assertEqual(d.result(), adbtray.QDialog.Accepted)
         for call in note.call_args_list:
             self.assertNotIn("&&", " ".join(str(a) for a in call.args))
+
+    def test_qr_pairing_resumes_a_paused_phone(self):
+        # pairing is an explicit "I want this phone"; a pause left over from
+        # an earlier disconnect would make the watch loop drop it again
+        adbtray.suspend_add("NEWPHONE")
+        adbtray.suspend_add("OTHERPHONE")
+        d = adbtray.PairDialog()
+        d._scan_name, d._scan_pwd = "awm-123456", "ABCDEF"
+        with mock.patch.object(adbtray, "sh", side_effect=self.fake_sh), \
+                mock.patch.object(adbtray, "notify"):
+            self.assertTrue(d.scan_watch_loop())
+        paused = {s.upper() for s in adbtray.suspended_serials()}
+        self.assertNotIn("NEWPHONE", paused)
+        self.assertIn("OTHERPHONE", paused)
+
+    def test_qr_is_the_first_way_to_add_a_device(self):
+        add = dict((k, rest) for k, *rest in
+                   dict(adbtray.main_menu_sections())["connect"])
+        children = [c[0] for c in add["add_device"][1]]
+        self.assertEqual(children, ["pair_qr", "pair_code", "usb_connect"])
+
+    def test_pairing_advert_in_either_adb_format(self):
+        f = adbtray.find_pairing_service
+        self.assertEqual(f("\tawm-1._adb-tls-pairing._tcp\t1.2.3.4:5\n",
+                           "awm-1"), "1.2.3.4:5")
+        self.assertEqual(f("awm-1\t_adb-tls-pairing._tcp\t1.2.3.4:6\n",
+                           "awm-1"), "1.2.3.4:6")
+        self.assertIsNone(f("awm-12._adb-tls-pairing._tcp\t1.2.3.4:7\n",
+                            "awm-1"))
 
     def test_qr_failure_is_reported_and_keeps_the_dialog(self):
         d = adbtray.PairDialog()
@@ -3616,6 +3681,29 @@ class RtlAndPairUiTests(unittest.TestCase):
         for d in (adbtray.SettingsDialog(), adbtray.PairDialog(),
                   adbtray.AboutDialog(versions=["adb: 1"])):
             self.assertEqual(d.layoutDirection(), Qt.LeftToRight)
+
+    def test_arabic_readiness_reads_right_to_left(self):
+        # "[ OK ]" is Latin; without a leading RLM Qt laid it out LTR
+        items = [(True, "خيارات المطوّر مفعّلة", "Developer options enabled")]
+        adbtray.S.data["lang"] = "ar"
+        d = adbtray.PairDialog()
+        d._stop_scan = True
+        d._on_readiness(items)
+        self.assertTrue(d.readiness.text().startswith("‏"))
+        adbtray.S.data["lang"] = "en"
+        d._on_readiness(items)
+        self.assertFalse(d.readiness.text().startswith("‏"))
+
+    def test_settings_checkboxes_span_the_form(self):
+        # in the field column alone a long label was cut off
+        from PyQt5.QtWidgets import QCheckBox, QFormLayout
+        d = adbtray.SettingsDialog()
+        for key, w in d.fields.items():
+            if not isinstance(w, QCheckBox):
+                continue
+            form = w.parentWidget().layout()
+            row, role = form.getWidgetPosition(w)
+            self.assertEqual(role, QFormLayout.SpanningRole, key)
 
     @unittest.skipUnless(importlib.util.find_spec("qrcode"),
                          "qrcode not installed")

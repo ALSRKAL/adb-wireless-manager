@@ -14,14 +14,28 @@ and reboots, and mirrors screens through scrcpy.
 
 ## Demo
 
-![Tray menu: every device in one row, whatever its transport](docs/demo/tray.png)
+![Tray menu: one row per phone, with its battery and how it is connected](docs/demo/tray.png)
 
-Two phones connected at once - one over USB, one wireless - each with its
-own submenu.
+One row per phone, whatever it is connected through: the Galaxy S24 Ultra is
+on USB and Wi-Fi at once, the Pixel 8 on Wi-Fi, and the saved tablet that is
+out of reach is being reconnected automatically. Each phone's submenu groups
+Screen, Control, Capture and Device actions.
 
-![Wireless pairing wizard for Android 11+](docs/demo/pairing.png)
+<p>
+  <img src="docs/demo/pairing.png" width="49%" alt="Pairing window: readiness checklist and a scannable QR code">
+  <img src="docs/demo/settings.png" width="49%" alt="Settings window, Connection tab">
+</p>
 
-The pairing wizard checks that the phone is ready before you pair.
+**Pairing** (left) checks that the phone is ready, then shows a QR code for
+*Pair device with QR code* on the phone. It pairs, connects the phone that
+paired and verifies the link, with a countdown and **Try again**.
+**Settings** (right) holds every option in four tabs, with validation.
+
+![About window: version, install kind and tool versions](docs/demo/about.png)
+
+The screenshots are rendered from the real tray code with fake phones:
+`QT_QPA_PLATFORM=offscreen python3 docs/demo/render_demo.py` (Arabic copies
+end in `.ar.png`).
 
 ## How it connects
 
@@ -77,7 +91,7 @@ consuming the whole retry budget.
 | Several devices connected at the same time | yes | yes |
 | One menu row per physical device, whatever it is connected through | yes | - |
 | Manual pause: a device you disconnect stays offline until you reconnect it | yes | yes |
-| Wireless pairing wizard for Android 11+ with a readiness checklist | yes | yes |
+| Wireless pairing for Android 11+ by QR code or pairing code, with a readiness checklist; connects the phone that paired | yes | yes |
 | Low-latency screen mirroring per device (scrcpy) | yes | - |
 | UHID keyboard: PC keyboard as a physical device, mouse keeps scrcpy's free default | yes | yes |
 | Input only: control the phone with the PC mouse/keyboard, nothing mirrored | yes | yes |
@@ -91,8 +105,9 @@ consuming the whole retry budget.
 | Device info: battery, storage, Android version, addresses | yes | - |
 | Device aliases | yes | - |
 | Environment doctor: adb, scrcpy, mDNS, network, watch service | yes | yes |
-| Arabic and English interface | yes | yes |
-| Update check against GitHub releases | yes | - |
+| Settings window with every option in tabs, validated | yes | - |
+| Arabic (right-to-left) and English interface | yes | yes |
+| Update check against GitHub releases, one-click update, About window | yes | `update` |
 
 ## Requirements
 
@@ -157,16 +172,34 @@ powershell -File scripts\adbconnect.ps1 connect    # Windows
 
 3. Unplug. The device is saved.
 
-On Android 11 and newer you can skip the cable entirely. In the tray open
-`Add a device → QR pairing (auto-scan)`: you get the numbered phone steps, an
-async readiness checklist, a crisp pairing QR, a 180-second countdown and the
-live pairing result. The scan starts as soon as that tab is opened, and the
-connect step only targets the phone at the pairing host - never another
-paired phone that happens to advertise first. If it times out, `Try again`
-generates fresh credentials and a new QR. If you prefer typing,
-`Wireless pairing with a code` keeps the dialog open while it pairs, then
-shows the real adb result. From the CLI, `adbconnect.sh pair` matches the
-pairing host the same way.
+### Fastest: pair by QR code, no cable (Android 11+)
+
+One scan pairs the phone, connects it, verifies the link and saves it - the
+same saved entry a USB connect makes, so `watch`, `reconnect` and the tray
+bring it back on their own from then on.
+
+1. On the phone: **Developer options → Wireless debugging → Pair device with
+   QR code**. The phone and this computer must be on the same Wi-Fi.
+2. Show the code on the computer:
+   - **Tray:** `Add a device → Scan a QR code (fastest)`.
+   - **Terminal:** `./scripts/adbconnect.sh qr` - the QR is drawn right in
+     the terminal (`qrencode` if installed, otherwise the Python `qrcode`
+     package from `requirements.txt`).
+3. Scan it. That is all: within a few seconds the phone is connected and
+   listed, and a mirror opens if auto-launch is on.
+
+How it works: the QR carries a fresh random service name and password
+(`WIFI:T:ADB;S:awm-…;P:…;;`). The phone advertises that name over mDNS; the
+tool pairs with that exact advert, then connects only to the connect service
+of the same host - never another paired phone that happens to advertise
+first - and verifies it with a real command round-trip. A phone you had
+disconnected by hand is resumed, since pairing it means you want it. The
+code is valid for 180 seconds; in the tray, `Try again` makes a new one.
+
+If you prefer typing, `Wireless pairing with a code` (tray) or
+`adbconnect.sh pair` (CLI) uses the six-digit code the phone shows, with the
+same host matching. On Windows the QR flow is in the tray; the PowerShell CLI
+has `pair`.
 
 ### After that
 
@@ -206,6 +239,7 @@ From the command line:
 ./scripts/adbconnect.sh disconnect   # drop wireless links on this machine
 ./scripts/adbconnect.sh doctor       # environment diagnostics
 ./scripts/adbconnect.sh pair         # Android 11+ wireless pairing
+./scripts/adbconnect.sh qr           # pair by scanning a QR in the terminal
 ./scripts/adbconnect.sh screen-off   # mirror with the physical screen off
 ./scripts/adbconnect.sh screen-on    # wake the physical screen
 ./scripts/adbconnect.sh input        # mouse/keyboard only, no screen (toggle)
@@ -523,6 +557,8 @@ adb-wireless-manager/
     workflows/ci.yml       Tests on Linux/Windows/macOS, lint, release gate
     workflows/release.yml  Tag -> verify -> binaries -> GitHub release
     dependabot.yml         Weekly updates for actions and Python pins
+  docs/demo/
+    render_demo.py     Renders the README screenshots (fake phones)
   CHANGELOG.md         What changed in each release
   install.sh           Linux and macOS installer
   uninstall.sh         Linux uninstaller

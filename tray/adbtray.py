@@ -30,7 +30,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QSpinBox, QSystemTrayIcon, QTabWidget,
                              QVBoxLayout, QWidget)
 
-__version__ = "15.3.0"
+__version__ = "15.3.1"
 APP_NAME = "ADB Wireless Manager"
 REPO = "ALSRKAL/adb-wireless-manager"
 REPO_URL = f"https://github.com/{REPO}"
@@ -430,10 +430,16 @@ def gen_pair_creds():
 
 
 def find_pairing_service(out, name):
+    """ip:port of the pairing advert named `name`, or None.
+
+    adb prints `name._adb-tls-pairing._tcp<TAB>ip:port`; some builds put the
+    service type in a column of its own (`name<TAB>_adb-tls-pairing._tcp`).
+    """
+    n = re.escape(name)
     for line in out.splitlines():
         m = re.match(
-            rf"\s*{re.escape(name)}\._adb-tls-pairing\._tcp\s+(\S+:\d+)"
-            r"\s*$", line)
+            rf"\s*{n}(?:\._adb-tls-pairing\._tcp|\s+_adb-tls-pairing\._tcp)"
+            r"\.?\s+(\S+:\d+)\s*$", line)
         if m:
             return m.group(1)
     return None
@@ -2604,7 +2610,7 @@ class SettingsDialog(QDialog):
         super().__init__()
         self.setWindowTitle(tr("الإعدادات - ADB Wireless",
                                "Settings - ADB Wireless"))
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(560)   # all four tab titles visible in English
         self.fields = {}
         self._initial_watch = int(S.get("watch_interval_sec"))
         lay = QVBoxLayout(self)
@@ -2641,7 +2647,9 @@ class SettingsDialog(QDialog):
         if tip:
             w.setToolTip(tip)
         self.fields[key] = w
-        form.addRow("", w)
+        # span both columns: in the field column alone a long label was
+        # cut off ("Reconnect automatically when...")
+        form.addRow(w)
         return w
 
     def _spin(self, form, key, lo, hi, label):
@@ -2926,7 +2934,8 @@ class AboutDialog(QDialog):
         summary = QLabel(
             f"{tr('النسخة', 'Version')}: v{__version__}<br>"
             f"{tr('طريقة التثبيت', 'Install kind')}: {install_kind()}<br>"
-            f"{tr('المسار', 'Path')}: {APP_ROOT}")
+            # LRE..PDF: in Arabic a bare path was mirrored ("home/user/.../")
+            f"{tr('المسار', 'Path')}: ‪{APP_ROOT}‬")
         summary.setTextFormat(Qt.RichText)
         summary.setWordWrap(True)
         summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -3283,7 +3292,11 @@ class PairDialog(QDialog):
         serial = norm_serial(serial) or probe["serial"]
         label = probe["model"] or serial or conn_addr
         if serial:
+            # saved like any other phone, so it reconnects on its own; and
+            # pairing means "I want this phone": drop an earlier pause, or
+            # the watch loop would disconnect it again within seconds
             save_cache_entry(serial, conn_addr, label)
+            suspend_del(serial)
         if _tray_ref is not None:
             _tray_ref.kick_refresh()
         return True, tr(f"متصل بـ {label} ({conn_addr})",
@@ -3327,7 +3340,10 @@ class PairDialog(QDialog):
         lang_en = S.get("lang") == "en"
         lines = [f"{marks[okk]} {en if lang_en else ar}"
                  for okk, ar, en in items]
-        self.readiness.setText("<br>".join(lines))
+        # "[ OK ]" is the first strong character, so Qt would lay the Arabic
+        # text out left-to-right; a leading RLM makes the paragraph RTL
+        self.readiness.setText(("" if lang_en else "‏")
+                               + "<br>".join(lines))
 
     # --- code tab ---------------------------------------------------------
     def scan(self):
@@ -3508,11 +3524,12 @@ def main_menu_sections(update_tag=None):
         ("connect", [
             ("reconnect_all", tr("إعادة اتصال الكل", "Reconnect all")),
             ("add_device", tr("إضافة جهاز", "Add a device"), [
-                ("usb_connect", tr("عبر كابل USB", "Over a USB cable")),
+                # fastest first: one scan pairs, connects and saves it
+                ("pair_qr", tr("مسح رمز QR (الأسرع)",
+                               "Scan a QR code (fastest)")),
                 ("pair_code", tr("اقتران لاسلكي برمز",
                                  "Wireless pairing with a code")),
-                ("pair_qr", tr("اقتران برمز QR (مسح تلقائي)",
-                               "QR pairing (auto-scan)")),
+                ("usb_connect", tr("عبر كابل USB", "Over a USB cable")),
             ]),
             ("disconnect_all", tr("فصل الكل", "Disconnect all")),
         ]),
