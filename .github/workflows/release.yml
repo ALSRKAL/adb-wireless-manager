@@ -9,7 +9,22 @@ permissions:
   contents: write
 
 jobs:
+  # Refuse to ship a tag that does not match the version in every file, and
+  # turn its CHANGELOG.md section into the release text - the tray's
+  # "What's new" opens that page.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the version; extract release notes
+        run: python3 tests/check_release.py "$GITHUB_REF_NAME" > release_notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release_notes.md
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -58,9 +73,13 @@ jobs:
           f="dist/${{ matrix.name }}${{ matrix.ext }}"
           test -s "$f" || { echo "::error::$f is missing or empty"; exit 1; }
           ls -l "$f"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/${{ matrix.name }}${{ matrix.ext }}
           fail_on_unmatched_files: true
+          body_path: release_notes.md
           generate_release_notes: true

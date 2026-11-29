@@ -4,8 +4,9 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)](#التثبيت)
 [![Python](https://img.shields.io/badge/python-3.9%2B-green)](requirements.txt)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/ALSRKAL/adb-wireless-manager)](https://github.com/ALSRKAL/adb-wireless-manager/releases/latest)
 
-[English documentation](README.md)
+[English documentation](README.md) - [سجل التغييرات](CHANGELOG.md)
 
 اتصل بأجهزة أندرويد عبر Wi-Fi من قائمة شريط النظام أو من سطر الأوامر. يدعم عدة
 أجهزة في وقت واحد، ويحافظ على الاتصال عبر انقطاع الشبكة وإعادة التشغيل، ويعرض
@@ -154,7 +155,8 @@ powershell -File scripts\adbconnect.ps1 connect    # ويندوز
 | قائمة الجهاز | الشاشة: عرض، سطح مكتب DeX، إطفاء، تشغيل - التحكم: إدخال فقط، ضبط كيبورد الهاتف - التقاط: لقطة، تسجيل - الجهاز: معلومات، تسمية، تحويل للاسلكي أو فصل |
 | الاتصال | إعادة اتصال الكل، إضافة جهاز (كابل USB، رمز اقتران، QR)، فصل الكل |
 | التطبيقات | تثبيت ملفات APK، منطقة إفلات APK |
-| الأدوات | الإعدادات، فحص النظام، عرض السجل |
+| التحديث (يظهر أولًا فقط عند توفر إصدار جديد) | تحديث إلى vX.Y.Z وإعادة التشغيل، ما الجديد |
+| الأدوات | الإعدادات، فحص النظام، عرض السجل، التحقق من التحديثات |
 | | إنهاء |
 
 من سطر الأوامر:
@@ -174,6 +176,7 @@ powershell -File scripts\adbconnect.ps1 connect    # ويندوز
 ./scripts/adbconnect.sh desktop 2560x1440/200   # مقاس وكثافة مخصّصان
 ./scripts/adbconnect.sh dex-hdmi     # DeX الكامل عبر بطاقة التقاط HDMI
 ./scripts/adbconnect.sh links        # اتصالات كل هاتف: USB واللاسلكي
+./scripts/adbconnect.sh update       # تحديث النسخة المستنسخة إلى آخر إصدار
 ./scripts/adbconnect.sh --transport wifi        # فرض الفيديو عبر اللاسلكي
 ```
 
@@ -388,6 +391,22 @@ gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings
 | ألغيت الاقتران من الهاتف | نفّذ `pair` أو وصّل الكابل مرة أخرى |
 | سحبت الكابل أثناء العرض | ينقل سطر الأوامر العرض إلى الاتصال اللاسلكي، فاتصال adb اللاسلكي لم يُقطع أصلًا |
 
+### التحديثات
+
+تصلك الإصدارات الجديدة من صفحة الإصدارات على GitHub. تتحقق الأيقونة عند
+التشغيل وكل 6 ساعات (يمكن إيقاف ذلك من الإعدادات)، أو عند الطلب عبر
+`التحقق من التحديثات`. وعند توفر إصدار يظهر إشعار فيه «تحديث الآن»، ويظهر في أول
+القائمة `تحديث إلى vX.Y.Z وإعادة التشغيل`. وطريقة التحديث حسب طريقة التثبيت:
+
+| طريقة التثبيت | ما يفعله «تحديث الآن» |
+|---------------|-----------------------|
+| `git clone` (طريقة المثبّت) | يتقدّم إلى وسم الإصدار ثم يعيد تشغيل الأيقونة. ويرفض مع ذكر السبب إذا كان في النسخة تعديلات محلية أو كانت على فرع آخر أو اختلفت عن الإصدار - فلا يُستبدل شيء |
+| ملف الإصدار التنفيذي | ينزّل نسخة نظامك ويتحقق من حجمها ومن SHA-256 (إن نشره GitHub) ثم يستبدلها ويعيد التشغيل، والتنزيل التالف يترك النسخة القديمة كما هي |
+| غير ذلك | يفتح صفحة الإصدار |
+
+ومن سطر الأوامر يفعل `adbconnect.sh update` الشيء نفسه للنسخة المستنسخة.
+و`ما الجديد` و[CHANGELOG.md](CHANGELOG.md) يعرضان تغييرات كل إصدار.
+
 ## الإعدادات
 
 تشترك الأيقونة وسطر الأوامر في الملف `~/.config/adbconnect/settings.json` الذي
@@ -434,7 +453,13 @@ adb-wireless-manager/
     adbtray.py         تطبيق أيقونة Qt متعدد المنصات
   tests/
     test_core.py       اختبارات وحدة لا تحتاج جهازًا
+    check_release.py   بوابة الإصدار: رقم واحد في كل الملفات + سجل التغييرات
     run_tests.sh       تحليل ثابت مع اختبارات الوحدة
+  .github/
+    workflows/ci.yml       اختبارات لينكس/ويندوز/ماك والفحص وبوابة الإصدار
+    workflows/release.yml  وسم -> تحقق -> ملفات تنفيذية -> إصدار GitHub
+    dependabot.yml         تحديثات أسبوعية لـ Actions وحزم Python
+  CHANGELOG.md         ما تغيّر في كل إصدار
   install.sh           مثبّت لينكس وماك
   uninstall.sh         مزيل التثبيت
   install.ps1          مثبّت ويندوز
@@ -487,7 +512,17 @@ LIVE=1 ./tests/run_tests.sh   # مع فحص حي لـ adb والخدمة وال�
 
 ## المساهمة
 
-شغّل `./tests/run_tests.sh` قبل أي طلب دمج.
+شغّل `./tests/run_tests.sh` قبل أي طلب دمج، فهو يشغّل ما يشغّله CI.
+
+| سير العمل | متى | ماذا |
+|-----------|-----|------|
+| CI | كل دفع إلى `main` وكل طلب دمج | بوابة الإصدار، واختبارات الوحدة على لينكس وويندوز وماك، وshellcheck وفحص bash، وفحص تحليل PowerShell؛ والدفع الأحدث يلغي التشغيل الأقدم |
+| Release | عند وسم `vX.Y.Z` | يرفض الوسم الذي لا يطابق الإصدار في كل الملفات، ويبني الأيقونة لويندوز ولينكس وماك، وينشر الإصدار بنص قسمه من CHANGELOG - وهو ما يراه فحص التحديثات في الأيقونة |
+| Dependabot | أسبوعيًا | طلبات دمج لتحديث GitHub Actions وحزم Python |
+
+لنشر إصدار: ضع رقمه في `scripts/adbconnect.sh` و`tray/adbtray.py`
+و`scripts/adbconnect.ps1`، وأضف قسم `## X.Y.Z` إلى `CHANGELOG.md`، وادمج، ثم
+`git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
 
 ## الترخيص
 

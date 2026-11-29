@@ -2224,6 +2224,171 @@ class DexHdmiTests(unittest.TestCase):
         self.assertIn("Full DeX via HDMI capture", _read("tray", "adbtray.py"))
 
 
+class UpdaterTests(unittest.TestCase):
+    """In-app updates: each install kind refuses rather than guesses."""
+
+    def test_install_kind(self):
+        with mock.patch.object(adbtray.sys, "frozen", True, create=True):
+            self.assertEqual(adbtray.install_kind(), "binary")
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.object(adbtray.shutil, "which",
+                                   return_value="/usr/bin/git"):
+                self.assertEqual(adbtray.install_kind(root), "source")
+                os.makedirs(os.path.join(root, ".git"))
+                self.assertEqual(adbtray.install_kind(root), "git")
+            with mock.patch.object(adbtray.shutil, "which",
+                                   return_value=None):
+                self.assertEqual(adbtray.install_kind(root), "source")
+
+    REL = {"tag": "v15.0.0", "url": "u", "assets": [
+        {"name": "ADBWirelessTray-linux-x64", "size": 5,
+         "browser_download_url": "L", "digest": "sha256:" + "ab" * 32},
+        {"name": "ADBWirelessTray-windows-x64.exe", "size": 7,
+         "browser_download_url": "W"},
+    ]}
+
+    def test_pick_release_asset_per_platform(self):
+        self.assertEqual(adbtray.pick_release_asset(self.REL, "linux"),
+                         ("L", 5, "ab" * 32))
+        self.assertEqual(adbtray.pick_release_asset(self.REL, "win32"),
+                         ("W", 7, ""))
+        self.assertIsNone(adbtray.pick_release_asset(self.REL, "darwin"))
+
+    def _git_run(self, status="", branch="main", fetch=0, merge=0):
+        def run(root, *args, timeout=60):
+            if args[0] == "status":
+                return mock.Mock(stdout=status, returncode=0)
+            if args[0] == "rev-parse":
+                return mock.Mock(stdout=branch + "\n", returncode=0)
+            if args[0] == "fetch":
+                return mock.Mock(stdout="", returncode=fetch)
+            if args[0] == "merge":
+                self.merged = args
+                return mock.Mock(stdout="", returncode=merge)
+            raise AssertionError(args)
+        return run
+
+    def _git_update(self, **kw):
+        self.merged = None
+        with mock.patch.object(adbtray, "_git", side_effect=self._git_run(**kw)), \
+             mock.patch.object(adbtray, "S") as s:
+            s.get.side_effect = dict(adbtray.DEFAULT_SETTINGS, lang="en").get
+            return adbtray.git_update("v15.0.0", "/repo")
+
+    def test_git_update_fast_forwards_to_the_tag(self):
+        ok, msg = self._git_update()
+        self.assertTrue(ok)
+        self.assertEqual(self.merged, ("merge", "--ff-only", "v15.0.0"))
+
+    def test_git_update_refuses_local_edits_other_branch_and_divergence(self):
+        self.assertIn("local edits", self._git_update(status=" M x")[1])
+        self.assertIsNone(self.merged)
+        self.assertIn("feature", self._git_update(branch="feature")[1])
+        self.assertIn("GitHub", self._git_update(fetch=1)[1])
+        ok, msg = self._git_update(merge=1)
+        self.assertFalse(ok)
+        self.assertIn("diverged", msg)
+
+    def _binary(self, payload, size, sha=""):
+        import hashlib
+        import io
+        rel = {"tag": "v15.0.0", "assets": [{
+            "name": adbtray.RELEASE_ASSETS["linux"], "size": size,
+            "browser_download_url": "https://example.invalid/app",
+            "digest": ("sha256:" + sha) if sha else ""}]}
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "app")
+            with open(exe, "wb") as f:
+                f.write(b"old")
+            opener = mock.MagicMock()
+            opener.return_value.__enter__.return_value = io.BytesIO(payload)
+            with mock.patch.object(adbtray.sys, "platform", "linux"), \
+                 mock.patch.object(adbtray, "IS_WINDOWS", False), \
+                 mock.patch.object(adbtray, "S") as s:
+                s.get.side_effect = dict(adbtray.DEFAULT_SETTINGS,
+                                         lang="en").get
+                ok, msg = adbtray.binary_update(rel, exe=exe, opener=opener)
+            with open(exe, "rb") as f:
+                content = f.read()
+            leftovers = os.listdir(d)
+        self.good_sha = hashlib.sha256(b"new!!").hexdigest()
+        return ok, msg, content, leftovers
+
+    def test_binary_update_swaps_a_verified_download(self):
+        import hashlib
+        sha = hashlib.sha256(b"new!!").hexdigest()
+        ok, msg, content, left = self._binary(b"new!!", 5, sha)
+        self.assertTrue(ok)
+        self.assertEqual(content, b"new!!")
+        self.assertEqual(left, ["app"])
+
+    def test_binary_update_keeps_the_old_build_on_a_bad_download(self):
+        for payload, size, sha in ((b"new!!", 9, ""), (b"", 0, ""),
+                                   (b"new!!", 5, "00" * 32)):
+            ok, msg, content, left = self._binary(payload, size, sha)
+            self.assertFalse(ok, (payload, size, sha))
+            self.assertIn("corrupt", msg)
+            self.assertEqual(content, b"old")
+            self.assertEqual(left, ["app"])
+
+    def test_restart_argv_marks_the_restart_once(self):
+        with mock.patch.object(adbtray.sys, "argv",
+                               ["adbtray.py", "--restarted", "-x"]):
+            argv = adbtray.restart_argv()
+        self.assertEqual(argv.count("--restarted"), 1)
+        self.assertIn("-x", argv)
+        self.assertEqual(argv[0], sys.executable)
+
+    def test_update_section_comes_first_only_when_available(self):
+        self.assertNotEqual(adbtray.main_menu_sections()[0][0], "update")
+        secs = adbtray.main_menu_sections("v15.0.0")
+        self.assertEqual(secs[0][0], "update")
+        self.assertEqual([i[0] for i in secs[0][1]],
+                         ["update_now", "whats_new"])
+        tools = dict(adbtray.main_menu_sections())["tools"]
+        self.assertIn("check_updates", [i[0] for i in tools])
+
+
+class ReleaseGateTests(unittest.TestCase):
+    """tests/check_release.py: CI and the release workflow both run it."""
+
+    def _mod(self):
+        spec = importlib.util.spec_from_file_location(
+            "check_release", os.path.join(ROOT, "tests", "check_release.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_repository_is_consistent(self):
+        problems, version = self._mod().check()
+        self.assertEqual(problems, [])
+        self.assertEqual(version, adbtray.__version__)
+
+    def test_wrong_tag_and_disagreeing_files_are_caught(self):
+        mod = self._mod()
+        problems, _ = mod.check("v0.0.1")
+        self.assertTrue(any("does not match" in p for p in problems))
+        with mock.patch.object(mod, "versions", return_value={
+                "a": "15.0.0", "b": "14.9.9"}):
+            problems, _ = mod.check()
+        self.assertTrue(any("disagree" in p for p in problems))
+
+    def test_changelog_section_extraction(self):
+        text = "# C\n\n## 2.0.0 - d\n\nnew\n\n## 1.0.0 - d\n\nold\n"
+        mod = self._mod()
+        self.assertEqual(mod.changelog_section("2.0.0", text), "new")
+        self.assertEqual(mod.changelog_section("1.0.0", text), "old")
+        self.assertIsNone(mod.changelog_section("3.0.0", text))
+
+    def test_workflows_run_the_gate(self):
+        self.assertIn("tests/check_release.py",
+                      _read(".github", "workflows", "ci.yml"))
+        rel = _read(".github", "workflows", "release.yml")
+        self.assertIn('check_release.py "$GITHUB_REF_NAME"', rel)
+        self.assertIn("body_path: release_notes.md", rel)
+        self.assertIn("needs: verify", rel)
+
+
 class MenuLayoutTests(unittest.TestCase):
     """The tray menu is built from ordered data, not added ad hoc."""
 
@@ -2442,6 +2607,14 @@ done
         # the window title stays ONE argument despite its spaces
         n0 = int(lines[0].split("|")[0])
         self.assertEqual(n0, 27)
+
+    def test_newest_release_tag(self):
+        script = sh_functions("newest_release_tag") + r"""
+printf '%s\n' v13.0.9 v13.0.10 v14.0.1 v9.9.9 latest v15.0.0-rc1 \
+    | newest_release_tag
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.strip(), "v14.0.1")
 
     def test_failover_only_on_a_real_unplug(self):
         script = sh_functions("should_failover") + r"""

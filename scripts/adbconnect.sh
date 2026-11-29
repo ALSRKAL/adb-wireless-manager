@@ -12,7 +12,7 @@
 set -uo pipefail
 IFS=$'\n\t'
 
-readonly VERSION="14.3.0"
+readonly VERSION="15.0.0"
 readonly SCRIPT_NAME="${0##*/}"
 # absolute path, so a detached failover supervisor can re-run this script
 _SP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)
@@ -189,6 +189,14 @@ declare -A T_AR=(
   [desktop_user]="تُستخدم قيمة --new-display الموجودة في ADBC_SCRCPY_ARGS."
   [desktop_pick]="حدد الجهاز أو أبقِ جهازًا واحدًا متصلًا."
   [desktop_failed]="لم تظهر الشاشة الافتراضية - خطأ scrcpy: %s"
+  [upd_check]="التحقق من آخر إصدار على GitHub..."
+  [upd_latest]="لديك أحدث إصدار (%s)."
+  [upd_done]="تم التحديث من %s إلى %s. أعد تشغيل الأيقونة لتطبيقه عليها."
+  [upd_nogit]="هذه النسخة ليست مستنسخة عبر git - نزّل الإصدار الجديد من صفحة الإصدارات على GitHub."
+  [upd_dirty]="في النسخة تعديلات محلية - احفظها أو تراجع عنها ثم أعد المحاولة."
+  [upd_branch]="النسخة ليست على الفرع main - انتقل إليه ثم أعد المحاولة."
+  [upd_fetch]="تعذر الوصول إلى GitHub - تحقق من الإنترنت."
+  [upd_diverged]="النسخة المحلية تختلف عن الإصدار - حدّثها يدويًا عبر git."
   [hdmi_card]="بطاقة الالتقاط: %s"
   [hdmi_nocard]="لم يُعثر على بطاقة التقاط HDMI. أجهزة الفيديو الموجودة: %s - وصّل البطاقة، أو حدّدها بـ ADBC_CAPTURE_DEVICE=/dev/videoN"
   [hdmi_viewer_failed]="لم تبدأ صورة بطاقة الالتقاط: %s"
@@ -278,6 +286,14 @@ declare -A T_EN=(
   [desktop_user]="Using the --new-display value from ADBC_SCRCPY_ARGS."
   [desktop_pick]="Name a device or keep exactly one connected."
   [desktop_failed]="The virtual display did not appear - scrcpy error: %s"
+  [upd_check]="Checking GitHub for the newest release..."
+  [upd_latest]="You have the latest version (%s)."
+  [upd_done]="Updated from %s to %s. Restart the tray to apply it there."
+  [upd_nogit]="This copy is not a git clone - download the new release from the GitHub releases page."
+  [upd_dirty]="This copy has local edits - commit or revert them, then retry."
+  [upd_branch]="This copy is not on the main branch - switch to it, then retry."
+  [upd_fetch]="Could not reach GitHub - check the internet connection."
+  [upd_diverged]="This copy has diverged from the release - update it by hand with git."
   [hdmi_card]="Capture card: %s"
   [hdmi_nocard]="No HDMI capture card found. Video devices: %s - plug the card in, or name it with ADBC_CAPTURE_DEVICE=/dev/videoN"
   [hdmi_viewer_failed]="The capture card picture did not start: %s"
@@ -1238,6 +1254,43 @@ action_dex_hdmi() { # [target] - toggle real DeX through an HDMI capture card
     log OK "$(t hdmi_on "$LINK_PICK")"
 }
 
+# ------------------------------------------------------------------------------
+# 7f) UPDATE: a clone follows the release tags. Fast-forward only, never over
+#     local edits or another branch; anything else is reported, not forced.
+# ------------------------------------------------------------------------------
+newest_release_tag() { # stdin `git tag -l` -> highest vX.Y.Z (pure)
+    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1.2,1n -k2,2n -k3,3n \
+        | tail -n 1
+}
+
+action_update() { # bring this clone to the newest release
+    local root tag new
+    root=$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)
+    if [[ -z "$root" || ! -d "$root/.git" ]] || ! have git; then
+        log ERR "$(t upd_nogit)"; return 1
+    fi
+    if [[ -n "$(git -C "$root" status --porcelain --untracked-files=no)" ]]; then
+        log ERR "$(t upd_dirty)"; return 1
+    fi
+    if [[ "$(git -C "$root" rev-parse --abbrev-ref HEAD)" != main ]]; then
+        log ERR "$(t upd_branch)"; return 1
+    fi
+    log INFO "$(t upd_check)"
+    if ! run_to 60 git -C "$root" fetch --tags origin >>"$LOG_FILE" 2>&1; then
+        log ERR "$(t upd_fetch)"; return 1
+    fi
+    tag=$(git -C "$root" tag -l 'v*' | newest_release_tag)
+    if [[ -z "$tag" ]]; then log ERR "$(t upd_fetch)"; return 1; fi
+    if git -C "$root" merge-base --is-ancestor "$tag" HEAD 2>/dev/null; then
+        log OK "$(t upd_latest "$VERSION")"; return 0
+    fi
+    if ! git -C "$root" merge --ff-only "$tag" >>"$LOG_FILE" 2>&1; then
+        log ERR "$(t upd_diverged)"; return 1
+    fi
+    new=$(sed -n 's/^readonly VERSION="\(.*\)"/\1/p' "$root/scripts/adbconnect.sh")
+    log OK "$(t upd_done "$VERSION" "${new:-$tag}")"
+}
+
 action_links() { # one row per physical phone: its USB and wireless links
     local t hw seen=" " links usb wifi pick n=0
     while IFS= read -r t; do
@@ -1752,6 +1805,7 @@ Commands:
   dex-hdmi [t]       the complete DeX through an HDMI capture card, driven
                      by this computer's mouse and keyboard (toggle)
   links              each phone's USB and wireless links, and the video link
+  update             bring this copy to the newest GitHub release
   doctor             environment + config diagnostics
   help               this screen
 
@@ -1795,7 +1849,7 @@ ARGS=()
 INPUT_OTG=false
 while (($#)); do
     case "$1" in
-        connect|reconnect|r|pair|watch|w|list|l|disconnect|doctor|help|screen-off|screen-on|input|desktop|dex|dex-hdmi|hdmi|links|__supervise)
+        connect|reconnect|r|pair|watch|w|list|l|disconnect|doctor|help|screen-off|screen-on|input|desktop|dex|dex-hdmi|hdmi|links|update|__supervise)
             [[ -z "$CMD" ]] && CMD="$1" || ARGS+=("$1") ;;
         -p|--port)      START_PORT="${2:?}"; shift ;;
         -r|--retries)   MAX_RETRIES="${2:?}"; shift ;;
@@ -1858,7 +1912,7 @@ fi
 # `connect` or `reconnect` only ever waits for the current pass to finish
 # instead of being refused outright.
 case "$CMD" in
-    list|l|disconnect|doctor|help|watch|w|screen-off|screen-on|input|desktop|dex|dex-hdmi|hdmi|links|__supervise)
+    list|l|disconnect|doctor|help|watch|w|screen-off|screen-on|input|desktop|dex|dex-hdmi|hdmi|links|update|__supervise)
         LOCK_REQUIRED=false ;;
     *)                                     LOCK_REQUIRED=true ;;
 esac
@@ -1899,6 +1953,7 @@ case "$CMD" in
     desktop|dex)  action_desktop "${ARGS[@]+"${ARGS[@]}"}" || RC=$? ;;
     dex-hdmi|hdmi) action_dex_hdmi "${ARGS[@]+"${ARGS[@]}"}" || RC=$? ;;
     links)        action_links || RC=$? ;;
+    update)       action_update || RC=$? ;;
     __supervise)  supervise_session "${ARGS[@]+"${ARGS[@]}"}" || RC=$? ;;
     doctor)       action_doctor ;;
     *)            usage; RC=1 ;;

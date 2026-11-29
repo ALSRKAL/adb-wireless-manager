@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QMenu, QMessageBox, QProgressBar, QPushButton,
                              QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-__version__ = "14.3.0"
+__version__ = "15.0.0"
 REPO = "ALSRKAL/adb-wireless-manager"
 REPO_URL = f"https://github.com/{REPO}"
 
@@ -1740,6 +1740,15 @@ def drop_from_cache(target):
         return False
 
 
+def open_url(url):
+    """Open a web page in the default browser. Never raises."""
+    try:
+        import webbrowser
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
 def open_in_file_manager(path):
     try:
         if IS_WINDOWS:
@@ -1899,6 +1908,143 @@ def parse_device_info(text):
             if ip not in info["ips"]:
                 info["ips"].append(ip)
     return info
+
+
+# --- Updates ----------------------------------------------------------------
+# Releases on GitHub are the update channel. How an update is applied depends
+# on how this copy was installed, and each path refuses rather than guesses:
+#   git     a clone: fast-forward to the newest release tag, never over
+#           local edits or another branch, then restart
+#   binary  a release build: download this platform's asset, check its size
+#           and SHA-256 (when GitHub publishes one), swap it in, restart
+#   source  anything else: open the release page
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RELEASE_ASSETS = {"win32": "ADBWirelessTray-windows-x64.exe",
+                  "darwin": "ADBWirelessTray-macos",
+                  "linux": "ADBWirelessTray-linux-x64"}
+
+
+def install_kind(root=APP_ROOT):
+    if getattr(sys, "frozen", False):
+        return "binary"
+    if os.path.isdir(os.path.join(root, ".git")) and shutil.which("git"):
+        return "git"
+    return "source"
+
+
+def fetch_latest_release(timeout=8):
+    """{'tag', 'url', 'assets'} of the newest GitHub release, or None."""
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{REPO}/releases/latest",
+        headers={"User-Agent": "awm-tray",
+                 "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception:
+        return None
+    tag = data.get("tag_name") or ""
+    if not tag:
+        return None
+    return {"tag": tag, "url": data.get("html_url") or f"{REPO_URL}/releases",
+            "assets": data.get("assets") or []}
+
+
+def pick_release_asset(release, platform=None):
+    """(download_url, size, sha256 or '') for this platform, or None."""
+    platform = platform or sys.platform
+    key = "linux" if platform.startswith("linux") else platform
+    name = RELEASE_ASSETS.get(key)
+    for a in (release or {}).get("assets", []):
+        if a.get("name") == name:
+            digest = a.get("digest") or ""
+            sha = digest[7:] if digest.startswith("sha256:") else ""
+            return a.get("browser_download_url"), a.get("size") or 0, sha
+    return None
+
+
+def _git(root, *args, timeout=60):
+    return subprocess.run(["git", "-C", root, *args], capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def git_update(tag, root=APP_ROOT):
+    """Fast-forward a clone to release `tag`. Returns (ok, message)."""
+    try:
+        if _git(root, "status", "--porcelain",
+                "--untracked-files=no").stdout.strip():
+            return False, tr("في النسخة تعديلات محلية - حدّث يدويًا",
+                             "This copy has local edits - update it by hand")
+        branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if branch != "main":
+            return False, tr(f"النسخة على الفرع {branch} وليس main",
+                             f"This copy is on branch {branch}, not main")
+        if _git(root, "fetch", "--tags", "origin").returncode != 0:
+            return False, tr("تعذر الوصول إلى GitHub", "Could not reach GitHub")
+        r = _git(root, "merge", "--ff-only", tag)
+        if r.returncode != 0:
+            return False, tr("النسخة المحلية تختلف عن الإصدار - حدّث يدويًا",
+                             "This copy has diverged from the release - "
+                             "update it by hand")
+    except (OSError, subprocess.SubprocessError):
+        return False, tr("تعذر تشغيل git", "Could not run git")
+    return True, tr(f"تم التحديث إلى {tag}", f"Updated to {tag}")
+
+
+def binary_update(release, exe=None, opener=None):
+    """Swap the running release build for the newest one. (ok, message)."""
+    import hashlib
+    exe = exe or sys.executable
+    asset = pick_release_asset(release)
+    if not asset:
+        return False, tr("لا يوجد ملف لهذا النظام في الإصدار",
+                         "The release has no build for this system")
+    url, size, sha = asset
+    tmp = exe + ".new"
+    opener = opener or urllib.request.urlopen
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "awm-tray"})
+        h = hashlib.sha256()
+        got = 0
+        with opener(req, timeout=60) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                out.write(chunk)
+                h.update(chunk)
+                got += len(chunk)
+        if got == 0 or (size and got != size) \
+                or (sha and h.hexdigest() != sha.lower()):
+            os.remove(tmp)
+            return False, tr("الملف المنزّل تالف - لم يُستبدل شيء",
+                             "The download is corrupt - nothing replaced")
+        if IS_WINDOWS:
+            # a running .exe cannot be overwritten, but it can be renamed
+            old = exe + ".old"
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(exe, old)
+        else:
+            os.chmod(tmp, 0o755)
+        os.replace(tmp, exe)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False, tr("فشل التنزيل - لم يُستبدل شيء",
+                         "Download failed - nothing replaced")
+    return True, tr(f"تم التحديث إلى {release['tag']}",
+                    f"Updated to {release['tag']}")
+
+
+def restart_argv():
+    """argv that starts this app again (same build, same arguments)."""
+    args = [a for a in sys.argv[1:] if a != "--restarted"] + ["--restarted"]
+    if getattr(sys, "frozen", False):
+        return [sys.executable] + args
+    return [sys.executable, os.path.abspath(__file__)] + args
 
 
 def version_is_newer(a, b):
@@ -2620,9 +2766,16 @@ class DropZone(QWidget):
 # The menus are described as data - ordered sections of (key, label) items -
 # and built from it, so the order is deliberate, the same everywhere and
 # testable. Most used first; things that change or end a session last.
-def main_menu_sections():
-    """Static part of the tray menu, below the device rows."""
-    return [
+def main_menu_sections(update_tag=None):
+    """Static part of the tray menu, below the device rows. An available
+    update gets its own section first, so it is seen without being in the
+    way."""
+    update = [("update", [
+        ("update_now", tr(f"تحديث إلى {update_tag} وإعادة التشغيل",
+                          f"Update to {update_tag} and restart")),
+        ("whats_new", tr("ما الجديد", "What's new")),
+    ])] if update_tag else []
+    return update + [
         ("connect", [
             ("reconnect_all", tr("إعادة اتصال الكل", "Reconnect all")),
             ("add_device", tr("إضافة جهاز", "Add a device"), [
@@ -2642,6 +2795,8 @@ def main_menu_sections():
             ("settings", tr("الإعدادات...", "Settings...")),
             ("doctor", tr("فحص النظام", "Doctor")),
             ("open_log", tr("عرض السجل", "Open log")),
+            ("check_updates", tr("التحقق من التحديثات",
+                                 "Check for updates")),
         ]),
         ("app", [
             ("quit", tr("إنهاء", "Quit")),
@@ -2706,6 +2861,8 @@ def ordered_device_rows(rows):
 
 class Tray(QSystemTrayIcon):
     op_done = pyqtSignal(str, str)
+    update_found = pyqtSignal(object)
+    restart_requested = pyqtSignal()
     op_refresh = pyqtSignal()
     state_ready = pyqtSignal(object)
     info_ready = pyqtSignal(str)
@@ -2733,6 +2890,9 @@ class Tray(QSystemTrayIcon):
         self.info_ready.connect(lambda text: QMessageBox.information(
             None, tr("معلومات الجهاز", "Device info"), text))
 
+        self.update_release = None
+        self.update_found.connect(self.on_update_found)
+        self.restart_requested.connect(self.restart_app)
         self.menu = QMenu()
         self.build_static()
 
@@ -2766,9 +2926,15 @@ class Tray(QSystemTrayIcon):
             "settings": lambda: SettingsDialog().exec_(),
             "doctor": self.doctor,
             "open_log": lambda: open_in_file_manager(LOG_FILE),
+            "check_updates": lambda: self.check_updates(manual=True),
+            "update_now": self.apply_update,
+            "whats_new": lambda: open_url(
+                (self.update_release or {}).get("url")
+                or f"{REPO_URL}/releases"),
             "quit": QApplication.quit,
         }
-        for n, (_, items) in enumerate(main_menu_sections()):
+        tag = (self.update_release or {}).get("tag")
+        for n, (_, items) in enumerate(main_menu_sections(tag)):
             if n:
                 self.menu.addSeparator()
             self._fill(self.menu, items, handlers)
@@ -3004,27 +3170,90 @@ class Tray(QSystemTrayIcon):
         time.sleep(20)
         while True:
             if S.get("check_updates"):
-                try:
-                    url = (f"https://api.github.com/repos/{REPO}/releases/"
-                           f"latest")
-                    req = urllib.request.Request(url,
-                                                 headers={"User-Agent":
-                                                          "awm-tray"})
-                    with urllib.request.urlopen(req, timeout=8) as resp:
-                        tag = json.loads(resp.read().decode()).get(
-                            "tag_name", "")
-                    if tag and version_is_newer(tag.lstrip("v"),
-                                                __version__):
-                        notify(
-                            tr("يتوفر تحديث جديد", "Update available"),
-                            tr(f"الإصدار {tag} متاح على GitHub",
-                               f"Version {tag} is on GitHub"))
-                        break
-                except Exception:
-                    pass
+                self.check_updates(manual=False)
             time.sleep(6 * 3600)
 
+    def check_updates(self, manual=False):
+        """Ask GitHub for the newest release; offer it when it is newer."""
+        def work():
+            rel = fetch_latest_release()
+            if rel is None:
+                if manual:
+                    notify(tr("التحديثات", "Updates"),
+                           tr("تعذر الوصول إلى GitHub", "Could not reach GitHub"))
+                return
+            if not version_is_newer(rel["tag"].lstrip("v"), __version__):
+                if manual:
+                    notify(tr("التحديثات", "Updates"),
+                           tr(f"لديك أحدث إصدار ({__version__})",
+                              f"You have the latest version ({__version__})"))
+                return
+            fresh = (self.update_release or {}).get("tag") != rel["tag"]
+            self.update_found.emit(rel)
+            if fresh or manual:
+                choice = actionable_notify(
+                    tr(f"يتوفر الإصدار {rel['tag']}",
+                       f"Version {rel['tag']} is available"),
+                    tr("التحديث يثبّت الجديد ويعيد تشغيل الأداة",
+                       "Updating installs it and restarts the app"),
+                    {"update": tr("تحديث الآن", "Update now"),
+                     "later": tr("لاحقًا", "Later")})
+                if choice == "update":
+                    self.apply_update()
+        if manual:
+            threading.Thread(target=work, daemon=True).start()
+        else:
+            work()
+
+    def on_update_found(self, release):
+        self.update_release = release
+        if self.menu.isVisible():
+            self.pending_static = True
+            return
+        self.build_static()
+        self._sig = None
+        self.rebuild_device_items()
+
+    def apply_update(self):
+        rel = self.update_release
+        if not rel:
+            self.check_updates(manual=True)
+            return
+
+        def job():
+            kind = install_kind()
+            if kind == "git":
+                ok, msg = git_update(rel["tag"])
+            elif kind == "binary":
+                ok, msg = binary_update(rel)
+            else:
+                open_url(rel["url"])
+                return
+            notify(tr("التحديثات", "Updates"), msg)
+            log(f"update {rel['tag']} via {kind}: {ok} {msg}")
+            if ok:
+                self.restart_requested.emit()
+        self.run_job(job)
+
+    def restart_app(self):
+        """Start the updated app in place of this one."""
+        argv = restart_argv()
+        log(f"restarting: {argv}")
+        if IS_WINDOWS:
+            subprocess.Popen(argv, creationflags=0x00000008)
+            QApplication.quit()
+            return
+        # exec keeps nothing open: the single-instance socket is not
+        # inheritable, so the new process can take the lock at once
+        os.execv(argv[0], argv)
+
     def on_menu_hidden(self):
+        if getattr(self, "pending_static", False):
+            self.pending_static = False
+            self.build_static()
+            self._sig = None
+            self.rebuild_device_items()
+            return
         if self.pending_rebuild:
             self.pending_rebuild = False
             self.rebuild_device_items()
@@ -3680,6 +3909,13 @@ def log(msg):
 
 def main():
     lock_sock = acquire_single_instance_lock()
+    if lock_sock is None and "--restarted" in sys.argv:
+        # after an update the old process may still be shutting down
+        for _ in range(20):
+            time.sleep(0.5)
+            lock_sock = acquire_single_instance_lock()
+            if lock_sock is not None:
+                break
     if lock_sock is None:
         notify("ADB Wireless Manager",
                tr("يعمل بالفعل في الشريط.", "Already running in the tray."))

@@ -4,8 +4,9 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)](#installation)
 [![Python](https://img.shields.io/badge/python-3.9%2B-green)](requirements.txt)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/ALSRKAL/adb-wireless-manager)](https://github.com/ALSRKAL/adb-wireless-manager/releases/latest)
 
-[التوثيق بالعربية](README.ar.md)
+[التوثيق بالعربية](README.ar.md) - [Changelog](CHANGELOG.md)
 
 Connect to Android devices over Wi-Fi from a system-tray menu or the command
 line. Handles several devices at once, keeps links alive across network drops
@@ -169,7 +170,8 @@ The menu is laid out in fixed groups, so nothing moves between refreshes:
 | A device's submenu | Screen: mirror, DeX desktop, screen off, screen on - Control: input only, phone keyboard settings - Capture: screenshot, recording - Device: info, rename, switch to wireless or disconnect |
 | Connect | Reconnect all, Add a device (USB cable, pairing code, QR), Disconnect all |
 | Apps | Install APK files, APK drop zone |
-| Tools | Settings, Doctor, Open log |
+| Update (only when a new release exists, shown first) | Update to vX.Y.Z and restart, What's new |
+| Tools | Settings, Doctor, Open log, Check for updates |
 | | Quit |
 
 From the command line:
@@ -189,6 +191,7 @@ From the command line:
 ./scripts/adbconnect.sh desktop 2560x1440/200   # custom size and density
 ./scripts/adbconnect.sh dex-hdmi     # full DeX through an HDMI capture card
 ./scripts/adbconnect.sh links        # each phone's USB + wireless links
+./scripts/adbconnect.sh update       # bring a git clone to the newest release
 ./scripts/adbconnect.sh --transport wifi        # force video over Wi-Fi
 ```
 
@@ -415,6 +418,23 @@ gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings
 | You unpair on the phone | Run `pair`, or connect the cable once more |
 | You pull the cable mid-mirror | The CLI moves the mirror to the wireless link; the adb wireless link was never dropped |
 
+### Updates
+
+New versions reach you from the GitHub releases. The tray checks at start
+and every 6 hours (switch it off in Settings), or on demand with
+`Check for updates`. When one exists, a notification offers *Update now* and
+the menu shows `Update to vX.Y.Z and restart` first. How it updates depends
+on how you installed:
+
+| Installed as | What *Update now* does |
+|--------------|------------------------|
+| `git clone` (the installer's way) | Fast-forwards to the release tag, then restarts the tray. It refuses, and says why, when the copy has local edits, is on another branch or has diverged - nothing is overwritten |
+| Release binary | Downloads this platform's build, checks its size and SHA-256 (when GitHub publishes one), swaps it in and restarts; a bad download leaves the old build untouched |
+| Anything else | Opens the release page |
+
+From the command line, `adbconnect.sh update` does the same for a clone.
+`What's new` and [CHANGELOG.md](CHANGELOG.md) list each release's changes.
+
 ## Configuration
 
 The tray and the CLI share `~/.config/adbconnect/settings.json`, written by the
@@ -462,7 +482,13 @@ adb-wireless-manager/
     adbtray.py         Cross-platform Qt tray application
   tests/
     test_core.py       Unit tests, no device required
+    check_release.py   Release gate: one version everywhere + changelog
     run_tests.sh       Static analysis plus unit tests
+  .github/
+    workflows/ci.yml       Tests on Linux/Windows/macOS, lint, release gate
+    workflows/release.yml  Tag -> verify -> binaries -> GitHub release
+    dependabot.yml         Weekly updates for actions and Python pins
+  CHANGELOG.md         What changed in each release
   install.sh           Linux and macOS installer
   uninstall.sh         Linux uninstaller
   install.ps1          Windows installer
@@ -515,7 +541,18 @@ may contain decorative glyphs, and every CLI message exists in both languages.
 
 ## Contributing
 
-Run `./tests/run_tests.sh` before opening a pull request.
+Run `./tests/run_tests.sh` before opening a pull request; it runs what CI
+runs.
+
+| Workflow | When | What |
+|----------|------|------|
+| CI | every push to `main` and every pull request | release gate, unit tests on Linux / Windows / macOS, shellcheck and bash syntax, PowerShell parse check; a newer push cancels the older run |
+| Release | a `vX.Y.Z` tag | refuses a tag that does not match the version in every file, builds the tray for Windows / Linux / macOS, publishes the release with its CHANGELOG section - which is what the tray's update check sees |
+| Dependabot | weekly | pull requests for GitHub Actions and Python pins |
+
+To ship a version: set it in `scripts/adbconnect.sh`, `tray/adbtray.py` and
+`scripts/adbconnect.ps1`, add its `## X.Y.Z` section to `CHANGELOG.md`, merge,
+then `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
 
 ## License
 
