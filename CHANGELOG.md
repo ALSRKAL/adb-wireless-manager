@@ -14,6 +14,16 @@ also the text of its GitHub release, so the tray's "What's new" shows it.
   starts with the Latin "[ OK ]", so Qt laid the paragraph out left-to-right.
 - About, in Arabic: the install path is no longer mirrored ("home/user/.../").
 
+### QR pairing: one scan, from the tray or the terminal
+
+- New CLI command `adbconnect.sh qr`: draws the pairing QR in the terminal,
+  pairs with that exact mDNS advert, connects the same host, verifies and
+  saves the phone like a USB connect does.
+- The tray lists `Scan a QR code (fastest)` first under `Add a device`.
+- Pairing a phone you had disconnected by hand resumes it; before, the watch
+  loop dropped it again within seconds (tray and CLI).
+- The pairing advert is recognised in both `adb mdns services` layouts.
+
 ### Docs
 
 - New README screenshots in English and Arabic (tray menu, pairing, settings,
@@ -26,6 +36,9 @@ also the text of its GitHub release, so the tray's "What's new" shows it.
   التبويبات الأربعة كاملة.
 - قائمة فحص الجاهزية في نافذة الاقتران تُقرأ من اليمين لليسار بالعربية، ومسار
   التثبيت في نافذة «حول» لم يعد معكوسًا.
+- أمر جديد `adbconnect.sh qr` يرسم رمز الاقتران في الطرفية، ويقترن ويتصل
+  ويحفظ الهاتف بمسحة واحدة. وفي الأيقونة صار «مسح رمز QR (الأسرع)» أول خيار.
+- اقتران هاتف كنت فصلته يدويًا يستأنفه، بدل أن تفصله حلقة المراقبة من جديد.
 - صور جديدة للملف التعريفي بالعربية والإنجليزية، تولّدها
   `docs/demo/render_demo.py` من كود الأيقونة الحقيقي بأجهزة وهمية.
 

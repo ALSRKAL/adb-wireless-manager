@@ -430,10 +430,16 @@ def gen_pair_creds():
 
 
 def find_pairing_service(out, name):
+    """ip:port of the pairing advert named `name`, or None.
+
+    adb prints `name._adb-tls-pairing._tcp<TAB>ip:port`; some builds put the
+    service type in a column of its own (`name<TAB>_adb-tls-pairing._tcp`).
+    """
+    n = re.escape(name)
     for line in out.splitlines():
         m = re.match(
-            rf"\s*{re.escape(name)}\._adb-tls-pairing\._tcp\s+(\S+:\d+)"
-            r"\s*$", line)
+            rf"\s*{n}(?:\._adb-tls-pairing\._tcp|\s+_adb-tls-pairing\._tcp)"
+            r"\.?\s+(\S+:\d+)\s*$", line)
         if m:
             return m.group(1)
     return None
@@ -3286,7 +3292,11 @@ class PairDialog(QDialog):
         serial = norm_serial(serial) or probe["serial"]
         label = probe["model"] or serial or conn_addr
         if serial:
+            # saved like any other phone, so it reconnects on its own; and
+            # pairing means "I want this phone": drop an earlier pause, or
+            # the watch loop would disconnect it again within seconds
             save_cache_entry(serial, conn_addr, label)
+            suspend_del(serial)
         if _tray_ref is not None:
             _tray_ref.kick_refresh()
         return True, tr(f"متصل بـ {label} ({conn_addr})",
@@ -3514,11 +3524,12 @@ def main_menu_sections(update_tag=None):
         ("connect", [
             ("reconnect_all", tr("إعادة اتصال الكل", "Reconnect all")),
             ("add_device", tr("إضافة جهاز", "Add a device"), [
-                ("usb_connect", tr("عبر كابل USB", "Over a USB cable")),
+                # fastest first: one scan pairs, connects and saves it
+                ("pair_qr", tr("مسح رمز QR (الأسرع)",
+                               "Scan a QR code (fastest)")),
                 ("pair_code", tr("اقتران لاسلكي برمز",
                                  "Wireless pairing with a code")),
-                ("pair_qr", tr("اقتران برمز QR (مسح تلقائي)",
-                               "QR pairing (auto-scan)")),
+                ("usb_connect", tr("عبر كابل USB", "Over a USB cable")),
             ]),
             ("disconnect_all", tr("فصل الكل", "Disconnect all")),
         ]),

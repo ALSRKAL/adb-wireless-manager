@@ -172,16 +172,34 @@ powershell -File scripts\adbconnect.ps1 connect    # Windows
 
 3. Unplug. The device is saved.
 
-On Android 11 and newer you can skip the cable entirely. In the tray open
-`Add a device → QR pairing (auto-scan)`: you get the numbered phone steps, an
-async readiness checklist, a crisp pairing QR, a 180-second countdown and the
-live pairing result. The scan starts as soon as that tab is opened, and the
-connect step only targets the phone at the pairing host - never another
-paired phone that happens to advertise first. If it times out, `Try again`
-generates fresh credentials and a new QR. If you prefer typing,
-`Wireless pairing with a code` keeps the dialog open while it pairs, then
-shows the real adb result. From the CLI, `adbconnect.sh pair` matches the
-pairing host the same way.
+### Fastest: pair by QR code, no cable (Android 11+)
+
+One scan pairs the phone, connects it, verifies the link and saves it - the
+same saved entry a USB connect makes, so `watch`, `reconnect` and the tray
+bring it back on their own from then on.
+
+1. On the phone: **Developer options → Wireless debugging → Pair device with
+   QR code**. The phone and this computer must be on the same Wi-Fi.
+2. Show the code on the computer:
+   - **Tray:** `Add a device → Scan a QR code (fastest)`.
+   - **Terminal:** `./scripts/adbconnect.sh qr` - the QR is drawn right in
+     the terminal (`qrencode` if installed, otherwise the Python `qrcode`
+     package from `requirements.txt`).
+3. Scan it. That is all: within a few seconds the phone is connected and
+   listed, and a mirror opens if auto-launch is on.
+
+How it works: the QR carries a fresh random service name and password
+(`WIFI:T:ADB;S:awm-…;P:…;;`). The phone advertises that name over mDNS; the
+tool pairs with that exact advert, then connects only to the connect service
+of the same host - never another paired phone that happens to advertise
+first - and verifies it with a real command round-trip. A phone you had
+disconnected by hand is resumed, since pairing it means you want it. The
+code is valid for 180 seconds; in the tray, `Try again` makes a new one.
+
+If you prefer typing, `Wireless pairing with a code` (tray) or
+`adbconnect.sh pair` (CLI) uses the six-digit code the phone shows, with the
+same host matching. On Windows the QR flow is in the tray; the PowerShell CLI
+has `pair`.
 
 ### After that
 
@@ -221,6 +239,7 @@ From the command line:
 ./scripts/adbconnect.sh disconnect   # drop wireless links on this machine
 ./scripts/adbconnect.sh doctor       # environment diagnostics
 ./scripts/adbconnect.sh pair         # Android 11+ wireless pairing
+./scripts/adbconnect.sh qr           # pair by scanning a QR in the terminal
 ./scripts/adbconnect.sh screen-off   # mirror with the physical screen off
 ./scripts/adbconnect.sh screen-on    # wake the physical screen
 ./scripts/adbconnect.sh input        # mouse/keyboard only, no screen (toggle)

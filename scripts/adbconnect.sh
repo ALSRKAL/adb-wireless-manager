@@ -221,6 +221,10 @@ declare -A T_AR=(
   [pair_ask]="أدخل رمز الاقتران المكوّن من 6 أرقام: "
   [pair_ok]="تم الاقتران بنجاح مع %s"
   [pair_fail]="فشل الاقتران. تأكد من الرمز وأن نافذة الاقتران ما زالت مفتوحة."
+  [qr_show]="على الهاتف: خيارات المطوّر > التصحيح اللاسلكي > «إقران الجهاز برمز QR»، ثم امسح هذا الرمز:"
+  [qr_wait]="بانتظار مسح الرمز (حتى %s ثانية، Ctrl+C للإلغاء)..."
+  [qr_timeout]="انتهى الوقت ولم يمسح الهاتف الرمز. أعد تشغيل الأمر لرمز جديد."
+  [qr_no_tool]="لا يمكن رسم رمز QR في الطرفية: ثبّت qrencode (مثلًا: sudo apt install qrencode) أو حزمة بايثون qrcode، أو استخدم: pair"
   [watch]="مراقبة مستمرة كل %s ثانية (Ctrl+C للإيقاف)..."
   [watch_lost]="انقطع %s - إعادة اتصال..."
   [kept_off]="الجهاز %s مفصول بطلبك - أُبقي مفصولًا (أعده بأمر reconnect)."
@@ -319,6 +323,10 @@ declare -A T_EN=(
   [pair_ask]="Enter the 6-digit pairing code: "
   [pair_ok]="Paired successfully with %s"
   [pair_fail]="Pairing failed. Check the code and keep the pairing dialog open."
+  [qr_show]="On the phone: Developer options > Wireless debugging > 'Pair device with QR code', then scan this:"
+  [qr_wait]="Waiting for the phone to scan (up to %ss, Ctrl+C to cancel)..."
+  [qr_timeout]="Time is up and the phone did not scan the code. Run the command again for a new one."
+  [qr_no_tool]="Cannot draw a QR code in this terminal: install qrencode (e.g. sudo apt install qrencode) or the Python qrcode package, or use: pair"
   [watch]="Watching every %ss (Ctrl+C to stop)..."
   [watch_lost]="%s dropped - reconnecting..."
   [kept_off]="%s was disconnected by you - kept off (bring it back with reconnect)."
@@ -1777,26 +1785,99 @@ action_pair() { # Android 11+ wireless debugging
     [[ "$code" =~ ^[0-9]{6}$ ]] || { log ERR "$(t pair_fail)"; return 1; }
     if run_to 25 adb pair "$target" "$code" >>"$LOG_FILE" 2>&1; then
         log OK "$(t pair_ok "$target")"
-        # The connect service runs on a different port than the pairing one
-        # and is published a moment later, so give the advert time to appear.
-        # Match on the pairing host: another paired phone's advert is not us.
-        local conn waited=0 ident label host="${target%:*}"
-        log INFO "$(t await_mdns)"
-        while (( waited < MDNS_WAIT )); do
-            conn=$(mdns_connect_for_host "$host")
-            [[ -n "${conn:-}" ]] && break
-            sleep 2; waited=$(( waited + 2 ))
-        done
-        [[ -z "${conn:-}" ]] && { log ERR "$(t pair_none)"; return 1; }
-        if connect_target "" "${conn%:*}" "${conn##*:}"; then
-            ident=$(serial_of_target "$conn")
-            label=$(device_label "$conn")
-            [[ -n "$ident" ]] && cache_put "$ident" "${conn%:*}" \
-                "${conn##*:}" "$label"
-            launch_scrcpy "$conn" "$label"
-            return 0
-        fi
-        return 1
+        pair_connect_host "${target%:*}"
+        return
+    fi
+    log ERR "$(t pair_fail)"; return 1
+}
+
+pair_connect_host() { # host - connect, verify and save the phone that paired
+    # The connect service runs on a different port than the pairing one and
+    # is published a moment later, so give the advert time to appear. Match
+    # on the pairing host: another paired phone's advert is not us.
+    local host="$1" conn waited=0 ident label
+    log INFO "$(t await_mdns)"
+    while (( waited < MDNS_WAIT )); do
+        conn=$(mdns_connect_for_host "$host")
+        [[ -n "${conn:-}" ]] && break
+        sleep 2; waited=$(( waited + 2 ))
+    done
+    [[ -z "${conn:-}" ]] && { log ERR "$(t pair_none)"; return 1; }
+    connect_target "" "${conn%:*}" "${conn##*:}" || return 1
+    ident=$(serial_of_target "$conn")
+    label=$(device_label "$conn")
+    if [[ -n "$ident" ]]; then
+        # saved like any other phone, so watch and reconnect bring it back;
+        # pairing is an explicit "I want this phone", so an earlier pause
+        # must not make the watch loop drop it again
+        cache_put "$ident" "${conn%:*}" "${conn##*:}" "$label"
+        suspend_del "$ident"
+    fi
+    launch_scrcpy "$conn" "$label"
+    return 0
+}
+
+qr_pair_payload() { # name password -> what Android's "Pair device with QR
+    printf 'WIFI:T:ADB;S:%s;P:%s;;' "$1" "$2"   # code" scanner expects
+}
+
+qr_random() { # length -> random [A-Z0-9] string
+    local s=""
+    while (( ${#s} < $1 )); do
+        s+=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Z0-9')
+    done
+    printf '%s' "${s:0:$1}"
+}
+
+pairing_service_for_name() { # name [rows] -> ip:port of that pairing advert
+    # adb prints "name._adb-tls-pairing._tcp<TAB>ip:port"; some builds put
+    # the service type in its own column. Only our name counts: another
+    # phone in pairing mode on the same network is not the one scanning.
+    local name="${1:-}" rows="${2:-}"
+    [[ -z "$name" ]] && return 1
+    [[ -n "$rows" ]] || rows=$(run_to 8 adb mdns services 2>/dev/null)
+    awk -v n="$name" '
+        ($1 == n "._adb-tls-pairing._tcp" ||
+         ($1 == n && $2 ~ /^_adb-tls-pairing\./)) && $NF ~ /:[0-9]+$/ {
+            print $NF; found = 1; exit }
+        END { exit !found }' <<<"$rows"
+}
+
+qr_render() { # text -> a scannable QR in the terminal, best tool available
+    if command -v qrencode >/dev/null 2>&1; then
+        qrencode -t ansiutf8 -m 2 -- "$1" && return 0
+    fi
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$1" 2>/dev/null <<'PY'
+import sys
+import qrcode
+q = qrcode.QRCode(border=2)
+q.add_data(sys.argv[1])
+q.make(fit=True)
+q.print_ascii(invert=True)
+PY
+}
+
+action_pair_qr() { # Android 11+: scan from the terminal, nothing to type
+    local name pwd svc limit=180 deadline
+    name="awm-$(qr_random 6)"
+    pwd=$(qr_random 8)
+    log INFO "$(t qr_show)"
+    if ! qr_render "$(qr_pair_payload "$name" "$pwd")"; then
+        log ERR "$(t qr_no_tool)"; return 1
+    fi
+    log INFO "$(t qr_wait "$limit")"
+    deadline=$(( SECONDS + limit ))
+    while (( SECONDS < deadline )); do
+        svc=$(pairing_service_for_name "$name") && break
+        sleep 1
+    done
+    [[ -z "${svc:-}" ]] && { log ERR "$(t qr_timeout)"; return 1; }
+    log OK "$(t pair_found "$svc")"
+    if run_to 25 adb pair "$svc" "$pwd" >>"$LOG_FILE" 2>&1; then
+        log OK "$(t pair_ok "$svc")"
+        pair_connect_host "${svc%:*}"
+        return
     fi
     log ERR "$(t pair_fail)"; return 1
 }
@@ -1888,6 +1969,8 @@ Commands:
                      name one (serial, ip or ip:port) to bring back only it
   pair [host:port] [code]
                      Android 11+ wireless pairing (auto mDNS discovery)
+  qr                 pair by scanning a QR code shown in the terminal:
+                     pairs, connects and saves the phone in one step
   watch, w           keep known devices connected (healing loop)
   list, l            show current adb devices
   disconnect [t|all] drop wireless links on this machine
@@ -1944,7 +2027,7 @@ ARGS=()
 INPUT_OTG=false
 while (($#)); do
     case "$1" in
-        connect|reconnect|r|pair|watch|w|list|l|disconnect|doctor|help|screen-off|screen-on|input|desktop|dex|dex-hdmi|hdmi|links|update|__supervise)
+        connect|reconnect|r|pair|qr|pair-qr|watch|w|list|l|disconnect|doctor|help|screen-off|screen-on|input|desktop|dex|dex-hdmi|hdmi|links|update|__supervise)
             [[ -z "$CMD" ]] && CMD="$1" || ARGS+=("$1") ;;
         -p|--port)      START_PORT="${2:?}"; shift ;;
         -r|--retries)   MAX_RETRIES="${2:?}"; shift ;;
@@ -2040,6 +2123,7 @@ case "$CMD" in
     connect)      action_connect || RC=$?; action_list ;;
     reconnect|r)  action_reconnect "${ARGS[0]:-}" || RC=$?; action_list ;;
     pair)         action_pair "${ARGS[0]:-}" "${ARGS[1]:-}" || RC=$? ;;
+    qr|pair-qr)   action_pair_qr || RC=$? ;;
     watch|w)      action_watch ;;
     list|l)       action_list ;;
     disconnect)   action_disconnect "${ARGS[0]:-all}" ;;

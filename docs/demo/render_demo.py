@@ -164,8 +164,12 @@ def main():
              "pairing.png", lang)
         save(render_dialog(adbtray.SettingsDialog(), tab=1),
              "settings.png", lang)
-        save(render_dialog(adbtray.AboutDialog(), wait=1.0),
-             "about.png", lang)
+        about = adbtray.AboutDialog()
+        # no install path in a published picture, not even a generic one
+        about.summary_label.setText(
+            f"{adbtray.tr('النسخة', 'Version')}: v{adbtray.__version__}<br>"
+            f"{adbtray.tr('طريقة التثبيت', 'Install kind')}: git")
+        save(render_dialog(about, wait=1.0), "about.png", lang)
     return 0
 
 
