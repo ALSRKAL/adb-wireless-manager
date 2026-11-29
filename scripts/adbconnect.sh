@@ -12,7 +12,7 @@
 set -uo pipefail
 IFS=$'\n\t'
 
-readonly VERSION="15.1.0"
+readonly VERSION="15.3.0"
 readonly SCRIPT_NAME="${0##*/}"
 # absolute path, so a detached failover supervisor can re-run this script
 _SP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)
@@ -515,6 +515,19 @@ mdns_target_for_serial() { # serial -> ip:port advertised for that serial
     want=$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]')
     [[ -z "$want" ]] && return 0
     mdns_entries | awk -F'\t' -v s="$want" '$1==s {print $2; exit}'
+}
+
+mdns_connect_for_host() { # host [entries] -> the connect advert of that host
+    # The connect service uses a different port than pairing and is published
+    # a moment later. Taking the first line of `adb mdns services` connected
+    # whichever paired phone answered first; the pairing target already told
+    # us the host, so only that host's advert is ours.
+    local host="${1:-}" rows="${2:-}"
+    [[ -z "$host" ]] && return 1
+    [[ -n "$rows" ]] || rows=$(mdns_entries)
+    awk -F'\t' -v h="$host" '
+        index($2, h ":") == 1 {print $2; found = 1; exit}
+        END {exit !found}' <<<"$rows"
 }
 
 wait_for_mdns_target() { # serial [seconds] -> ip:port once advertised
@@ -1766,10 +1779,11 @@ action_pair() { # Android 11+ wireless debugging
         log OK "$(t pair_ok "$target")"
         # The connect service runs on a different port than the pairing one
         # and is published a moment later, so give the advert time to appear.
-        local conn waited=0 ident label
+        # Match on the pairing host: another paired phone's advert is not us.
+        local conn waited=0 ident label host="${target%:*}"
         log INFO "$(t await_mdns)"
         while (( waited < MDNS_WAIT )); do
-            conn=$(mdns_entries | awk -F'\t' 'NR==1 {print $2}')
+            conn=$(mdns_connect_for_host "$host")
             [[ -n "${conn:-}" ]] && break
             sleep 2; waited=$(( waited + 2 ))
         done

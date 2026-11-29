@@ -12,3 +12,10 @@ devices.tsv
 .idea/
 .vscode/
 .fuse_hidden*
+
+# Mimosa security-hook session state (tool-local, never commit)
+.mimosa/
+tests/.mimosa/
+
+# Internal task briefs for agents (not project docs)
+docs/plans/

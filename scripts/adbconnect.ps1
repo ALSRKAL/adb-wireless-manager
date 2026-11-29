@@ -1,5 +1,5 @@
 # ==============================================================================
-#  ADB Wireless Manager - Windows CLI  v15.1.0
+#  ADB Wireless Manager - Windows CLI  v15.3.0
 #  connect / reconnect / list / disconnect / pair / watch / doctor /
 #  screen-off / screen-on / input / desktop / links
 #  Prefers Android 11+ wireless debugging over mDNS; the classic 'adb tcpip'
@@ -807,9 +807,44 @@ function Invoke-Reconnect {
     }
 }
 
+function Get-WirelessLinks([string]$Serial, [string]$Extra = '') {
+    # Every live wireless link of one phone, like bash drop_links: an
+    # adb-<SERIAL>-* mDNS transport name, or an ip:port link whose
+    # ro.serialno is the same phone. Dropping only the link named in the
+    # menu left the phone connected when it had two.
+    $want = ("$Serial").Trim().ToUpper()
+    $links = @()
+    if ($Extra) { $links += $Extra }
+    if (-not $want) { return $links }
+    foreach ($d in (Get-DeviceList)) {
+        if ($d.State -ne 'device') { continue }
+        if (-not (Test-NetTransport $d.Serial)) { continue }
+        $nameHit = $d.Serial.ToUpper().StartsWith("ADB-${want}-")
+        $serialHit = ((Get-TargetSerial $d.Serial) -eq $want)
+        if (($nameHit -or $serialHit) -and ($links -notcontains $d.Serial)) {
+            $links += $d.Serial
+        }
+    }
+    return $links
+}
+
+function Invoke-KeepPausedOff {
+    # adb re-attaches a paired phone by itself after a Wi-Fi rejoin or a
+    # reboot; a phone the user disconnected stays off until they reconnect.
+    foreach ($serial in (Get-Suspended)) {
+        if (-not $serial) { continue }
+        foreach ($t in (Get-WirelessLinks $serial)) {
+            if (-not $t) { continue }
+            $null = adb disconnect $t 2>&1
+            Write-Log 'INFO' "Kept paused $serial off ($t)"
+        }
+    }
+}
+
 function Invoke-WatchLoop {
     Write-Log 'INFO' "Watching every ${WatchInterval}s (Ctrl+C to stop)..."
     while ($true) {
+        Invoke-KeepPausedOff
         Invoke-Reconnect -Auto
         Start-Sleep -Seconds $WatchInterval
     }
@@ -817,13 +852,28 @@ function Invoke-WatchLoop {
 
 function Invoke-Disconnect([string]$What = 'all') {
     # Host side only: the phone keeps its Wireless-debugging toggle as-is.
-    foreach ($d in (Get-DeviceList)) {
-        if ($d.State -eq 'device' -and -not $d.Usb) {
-            Suspend-Device (Get-TargetSerial $d.Serial)
+    if ($What -eq 'all') {
+        foreach ($d in (Get-DeviceList)) {
+            if ($d.State -eq 'device' -and -not $d.Usb) {
+                Suspend-Device (Get-TargetSerial $d.Serial)
+            }
         }
+        $null = adb disconnect 2>&1
+        Write-Log 'OK' 'Disconnected: all (stays off until you reconnect)'
+        return
     }
-    if ($What -eq 'all') { $null = adb disconnect 2>&1 }
-    else { $null = adb disconnect $What 2>&1 }
+    $serial = Get-TargetSerial $What
+    if ((-not $serial) -and ($What -match '^adb-([A-Za-z0-9]+)-')) {
+        $serial = $Matches[1].ToUpper()
+    }
+    if ($serial) {
+        Suspend-Device $serial
+        foreach ($t in (Get-WirelessLinks $serial $What)) {
+            if ($t) { $null = adb disconnect $t 2>&1 }
+        }
+    } else {
+        $null = adb disconnect $What 2>&1
+    }
     Write-Log 'OK' "Disconnected: $What (stays off until you reconnect)"
 }
 
@@ -909,7 +959,7 @@ function Invoke-Doctor {
 
 function Show-Help {
     Write-Host @"
-ADB Wireless Manager v15.1.0 (Windows)
+ADB Wireless Manager v15.3.0 (Windows)
 
 Usage: .\scripts\adbconnect.ps1 [command] [-Port N] [-Retries N] [-NoScrcpy]
        [-LowLatency:$false] [-HidMode] [-Otg] [-Transport auto|usb|wifi]

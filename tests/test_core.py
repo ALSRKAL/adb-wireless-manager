@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Unit tests for ADB Wireless Manager core logic (no GUI / no device needed)."""
+import io
 import os
 import re
 import importlib.util
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -22,8 +24,11 @@ _qt_app = None
 def ensure_qt_app():
     global _qt_app
     from PyQt5.QtWidgets import QApplication
-    if QApplication.instance() is None:
+    app = QApplication.instance()
+    if app is None:
         _qt_app = QApplication([])
+        app = _qt_app
+    return app
 
 
 ADB_DEVICES_MIXED = """List of devices attached
@@ -119,13 +124,13 @@ class CacheTests(unittest.TestCase):
 class MdnsTests(unittest.TestCase):
     def test_parses_connect_targets_only_and_dedupes(self):
         with mock.patch.object(adbtray, "sh", return_value=MDNS_SAMPLE):
-            targets = adbtray.mdns_targets()
+            targets = [t for _serial, t in adbtray.mdns_entries()]
         self.assertEqual(targets,
                          ["192.168.100.100:37123", "192.168.100.65:44115"])
 
     def test_empty_output(self):
         with mock.patch.object(adbtray, "sh", return_value=""):
-            self.assertEqual(adbtray.mdns_targets(), [])
+            self.assertEqual(adbtray.mdns_entries(), [])
 
 
 class PhoneIpsTests(unittest.TestCase):
@@ -178,12 +183,11 @@ class SuspendTests(unittest.TestCase):
     def test_add_list_clear_roundtrip(self):
         self.assertEqual(adbtray.suspended_serials(), [])
         adbtray.suspend_add("R5CX15D4P7P")
-        self.assertTrue(adbtray.is_suspended("R5CX15D4P7P"))
+        self.assertEqual(adbtray.suspended_serials(), ["R5CX15D4P7P"])
         adbtray.suspend_add("RZCN8017T9E")
         self.assertEqual(len(adbtray.suspended_serials()), 2)
         adbtray.suspend_del("R5CX15D4P7P")
-        self.assertFalse(adbtray.is_suspended("R5CX15D4P7P"))
-        self.assertTrue(adbtray.is_suspended("RZCN8017T9E"))
+        self.assertEqual(adbtray.suspended_serials(), ["RZCN8017T9E"])
 
     def test_add_same_serial_no_duplicates(self):
         adbtray.suspend_add("SER1")
@@ -191,12 +195,16 @@ class SuspendTests(unittest.TestCase):
         self.assertEqual(adbtray.suspended_serials(), ["SER1"])
 
     def test_case_insensitive_matching(self):
+        # callers normalise both sides; the tray and the heal loop compare
+        # norm_serial(stored) with the device serial
         adbtray.suspend_add("serial1")
-        self.assertTrue(adbtray.is_suspended("SERIAL1"))
+        stored = {adbtray.norm_serial(s)
+                  for s in adbtray.suspended_serials()}
+        self.assertIn(adbtray.norm_serial("SERIAL1"), stored)
 
     def test_empty_serial_is_ignored(self):
         adbtray.suspend_add("")
-        self.assertFalse(adbtray.is_suspended(""))
+        self.assertEqual(adbtray.suspended_serials(), [])
 
 
 class MdnsEntryTests(unittest.TestCase):
@@ -395,7 +403,16 @@ class GuiSmokeTests(unittest.TestCase):
     def test_pair_dialog_qr_start_tab(self):
         ensure_qt_app()
         d = adbtray.PairDialog(start_tab="qr")
-        self.assertEqual(d._tabs.currentIndex(), 2)
+        self.assertEqual(d._tabs.currentIndex(), 0)
+
+    def test_pair_dialog_has_no_manual_qr_tab(self):
+        ensure_qt_app()
+        d = adbtray.PairDialog()
+        self.assertEqual(d._tabs.count(), 2)
+        self.assertIs(d._tabs.widget(0), d._scan_tab)
+        texts = [d._tabs.tabText(i) for i in range(2)]
+        self.assertNotIn("Manual QR", texts)
+        self.assertNotIn("QR يدوي", texts)
 
     def test_mdns_target_for_serial(self):
         entries = [("R5CX15D4P7P", "192.168.1.5:1234"),
@@ -438,11 +455,16 @@ class V1303Tests(unittest.TestCase):
                          "192.168.1.9:39999")
         self.assertIsNone(adbtray.find_pairing_service(out, "nope"))
 
-    def test_find_connect_service(self):
-        out = "\tadb-x._adb-tls-connect._tcp\t192.168.100.100:37123\n"
-        self.assertEqual(adbtray.find_connect_service(out),
-                         "192.168.100.100:37123")
-        self.assertIsNone(adbtray.find_connect_service("nothing here"))
+    def test_find_connect_service_by_host(self):
+        out = ("\tadb-old._adb-tls-connect._tcp\t192.168.0.4:46337\n"
+               "\tadb-new._adb-tls-connect._tcp\t192.168.0.50:37555\n")
+        self.assertEqual(
+            adbtray.find_connect_service_for_host(out, "192.168.0.50"),
+            "192.168.0.50:37555")
+        self.assertIsNone(
+            adbtray.find_connect_service_for_host(out, "192.168.0.5"))
+        self.assertIsNone(
+            adbtray.find_connect_service_for_host("nothing here", "1.2.3.4"))
 
     def test_mdns_entries_include_classic_adb_tcp(self):
         out = ("List of discovered mdns services\n"
@@ -2623,6 +2645,110 @@ class AutoReconnectTests(unittest.TestCase):
                     os.close(fd)
 
 
+class TrayLookTests(unittest.TestCase):
+    """Panel icon state, menu header, device titles, icons on every item."""
+
+    def setUp(self):
+        self._lang = adbtray.S.data.get("lang")
+        adbtray.S.data["lang"] = "en"
+
+    def tearDown(self):
+        adbtray.S.data["lang"] = self._lang
+
+    def test_tray_status(self):
+        on = {"online": True}
+        off = {"online": False}
+        self.assertEqual(adbtray.tray_status([on, on, off]), ("ok", 2))
+        self.assertEqual(adbtray.tray_status([off]), ("none", 0))
+        self.assertEqual(adbtray.tray_status([on], adb_ok=False),
+                         ("missing", 0))
+        self.assertEqual(adbtray.tray_status([on], busy=True), ("busy", 0))
+
+    def test_menu_summary(self):
+        view = [{"online": True, "serial": "A"},
+                {"online": True, "serial": "B"},
+                {"online": False, "state": "unauthorized", "serial": "C"},
+                {"online": False, "state": None, "serial": "D"},
+                {"online": False, "state": None, "serial": "E"}]
+        self.assertEqual(adbtray.menu_summary(view, {"d"}),
+                         "2 connected  \u00b7  1 waiting  \u00b7  "
+                         "1 paused  \u00b7  1 offline")
+        self.assertEqual(adbtray.menu_summary([]), "No devices yet")
+
+    def test_device_title_and_link(self):
+        row = {"label": "S24", "battery": 80, "usb_target": "U",
+               "net_target": "N"}
+        self.assertEqual(adbtray.device_title(row),
+                         "S24   \u00b7   80%   \u00b7   USB + Wi-Fi")
+        usb_paused = {"label": "Note20", "battery": None, "usb_target": "U",
+                      "net_target": ""}
+        self.assertEqual(adbtray.link_text(usb_paused, paused=True),
+                         "USB \u00b7 Wi-Fi paused")
+        self.assertEqual(adbtray.link_text(usb_paused), "USB")
+
+    def test_paused_usb_phone_offers_resume(self):
+        secs = adbtray.device_menu_sections(
+            {"usb_target": "U", "net_target": "", "paused": True},
+            linux=False)
+        self.assertEqual(dict(secs[-1][1])["to_wireless"], "Resume wireless")
+
+    def test_every_menu_key_has_an_icon(self):
+        keys = []
+        for _, items in adbtray.main_menu_sections("v9.9.9"):
+            for it in items:
+                keys.append(it[0])
+                keys += [c[0] for c in (it[2] if len(it) > 2 else [])]
+        for usb, net in (("U", ""), ("U", "N")):
+            for _, items in adbtray.device_menu_sections(
+                    {"usb_target": usb, "net_target": net}, linux=True):
+                keys += [i[0] for i in items]
+        missing = sorted(set(keys) - set(adbtray.MENU_ICONS))
+        self.assertEqual(missing, [])
+
+    def test_status_icon_draws_every_state(self):
+        ensure_qt_app()
+        for kind, count in (("ok", 3), ("ok", 12), ("busy", 0),
+                            ("none", 0), ("missing", 0)):
+            icon = adbtray.status_icon(kind, count)
+            self.assertFalse(icon.isNull(), kind)
+            self.assertGreaterEqual(len(icon.availableSizes()), 3)
+        self.assertFalse(adbtray.dot_icon("paused").isNull())
+
+    def test_icon_theme_is_found_when_qt_has_none(self):
+        gs = mock.Mock(return_value=mock.Mock(stdout="'Yaru'\n"))
+        self.assertEqual(adbtray.desktop_icon_theme(run=gs), "Yaru")
+        none = mock.Mock(return_value=mock.Mock(stdout=""))
+        # os.path.join uses '\' on Windows; the probe must not care
+        self.assertEqual(
+            adbtray.desktop_icon_theme(
+                run=none,
+                exists=lambda p: p.replace("\\", "/").endswith("/Adwaita")),
+            "Adwaita")
+        broken = mock.Mock(side_effect=OSError)
+        self.assertEqual(adbtray.desktop_icon_theme(
+            run=broken, exists=lambda p: False), "")
+
+    def test_restart_spawns_a_new_process_never_exec(self):
+        """exec kept the pid, and GNOME dropped the re-registered icon."""
+        src = _read("tray", "adbtray.py")
+        body = src[src.index("    def restart_app(self):"):]
+        body = body[:body.index("\n    def ", 10)]
+        self.assertNotIn("os.execv(", body)
+        self.assertIn("subprocess.Popen(argv", body)
+        t = adbtray.Tray.__new__(adbtray.Tray)
+        t.hide = mock.Mock()
+        with mock.patch.object(adbtray, "IS_WINDOWS", False), \
+             mock.patch("subprocess.Popen") as pop, \
+             mock.patch.object(adbtray, "QApplication") as qa, \
+             mock.patch.object(adbtray, "log"), \
+             mock.patch("os.execv") as execv:
+            t.restart_app()
+        pop.assert_called_once()
+        self.assertTrue(pop.call_args.kwargs.get("start_new_session"))
+        qa.quit.assert_called_once()
+        execv.assert_not_called()
+
+
 class MenuLayoutTests(unittest.TestCase):
     """The tray menu is built from ordered data, not added ad hoc."""
 
@@ -2842,6 +2968,23 @@ done
         n0 = int(lines[0].split("|")[0])
         self.assertEqual(n0, 27)
 
+    def test_cli_pair_connects_the_paired_host(self):
+        rows = ("OTHER\t192.168.0.4:46337\n"
+                "NEWPHONE\t192.168.0.50:37555\n"
+                "DUPLICATE\t192.168.0.50:37556\n")
+        script = sh_functions("mdns_connect_for_host") + f"""
+mdns_connect_for_host 192.168.0.50 {_shq(rows)}
+mdns_connect_for_host 192.168.0.5 {_shq(rows)} || echo NONE
+mdns_connect_for_host 192.168.0.4 {_shq(rows)}
+mdns_connect_for_host "" {_shq(rows)} || echo NONE
+"""
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), [
+            "192.168.0.50:37555", "NONE", "192.168.0.4:46337", "NONE"])
+        self.assertIn('conn=$(mdns_connect_for_host "$host")',
+                      _read("scripts", "adbconnect.sh"))
+
     def test_newest_release_tag(self):
         script = sh_functions("newest_release_tag") + r"""
 printf '%s\n' v13.0.9 v13.0.10 v14.0.1 v9.9.9 latest v15.0.0-rc1 \
@@ -3001,6 +3144,620 @@ printf '%s\\n' "${{SCRCPY_ARGV[@]}}"
         self.assertIn("--video-bit-rate=12M", mirror)
         self.assertFalse(any("--new-display" in a for a in mirror))
         self.assertNotIn("-S", mirror)
+
+
+# --- v15.3 regressions -------------------------------------------------------
+PAIRING_MDNS = """List of discovered mdns services
+\tadb-OTHEROLD-aaa._adb-tls-connect._tcp\t192.168.0.4:46337
+\tawm-123456._adb-tls-pairing._tcp\t192.168.0.50:39999
+\tadb-NEWPHONE-bbb._adb-tls-connect._tcp\t192.168.0.50:37555
+"""
+
+CONNECTED_DEVICES = """List of devices attached
+192.168.0.50:37555	device product:x model:SM_A123 device:x
+192.168.0.4:46337	device product:y model:SM_OTHER device:y
+"""
+
+PROBE_OUT = ("AWM_SERIAL=NEWPHONE\nAWM_MODEL=SM_A123\n"
+             "AWM_SDK=34\nAWM_WIFI=1\nAWM_BATTERY=55\n")
+
+
+def wait_until(predicate, timeout=8.0):
+    app = ensure_qt_app()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.02)
+    app.processEvents()
+    return bool(predicate())
+
+
+class PairingRegressionTests(unittest.TestCase):
+    """1.1/1.2: pair one phone, connect that phone - never the first advert."""
+
+    def setUp(self):
+        ensure_qt_app()
+        self.calls = []
+        fd, self.cache = tempfile.mkstemp(suffix=".tsv")
+        os.close(fd)
+        self._cache = adbtray.CACHE_FILE
+        adbtray.CACHE_FILE = self.cache
+        self._tray = adbtray._tray_ref
+        adbtray._tray_ref = None
+        self._lang = adbtray.S.data.get("lang")
+        adbtray.S.data["lang"] = "en"
+
+    def tearDown(self):
+        adbtray.CACHE_FILE = self._cache
+        adbtray._tray_ref = self._tray
+        adbtray.S.data["lang"] = self._lang
+        if os.path.exists(self.cache):
+            os.unlink(self.cache)
+
+    def fake_sh(self, cmd, timeout=10):
+        self.calls.append(list(cmd))
+        if cmd[:3] == ["adb", "mdns", "services"]:
+            return PAIRING_MDNS
+        if cmd[:2] == ["adb", "pair"]:
+            return ("Successfully paired to 192.168.0.50:39999 "
+                    "[guid=adb-NEWPHONE-bbb]\n")
+        if cmd[:2] == ["adb", "connect"]:
+            return f"connected to {cmd[2]}\n"
+        if cmd[:3] == ["adb", "devices", "-l"]:
+            return CONNECTED_DEVICES
+        if cmd[:2] == ["adb", "-s"] and cmd[-1].startswith("echo AWM_"):
+            return PROBE_OUT
+        return ""
+
+    def connects(self):
+        return [c[2] for c in self.calls if c[:2] == ["adb", "connect"]]
+
+    def test_qr_scan_connects_the_phone_that_paired(self):
+        d = adbtray.PairDialog()
+        d._scan_name, d._scan_pwd = "awm-123456", "ABCDEF"
+        done = mock.Mock()
+        d.scan_done.connect(done)
+        with mock.patch.object(adbtray, "sh", side_effect=self.fake_sh), \
+                mock.patch.object(adbtray, "notify") as note:
+            self.assertTrue(d.scan_watch_loop())
+        self.assertEqual(self.connects(), ["192.168.0.50:37555"])
+        self.assertNotIn("192.168.0.4:46337", self.connects())
+        rows = adbtray.cached_entries()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "NEWPHONE")
+        self.assertEqual(rows[0][1], "192.168.0.50:37555")
+        self.assertNotEqual(rows[0][2], "?")
+        done.assert_called_once()
+        self.assertEqual(d.result(), adbtray.QDialog.Accepted)
+        for call in note.call_args_list:
+            self.assertNotIn("&&", " ".join(str(a) for a in call.args))
+
+    def test_qr_failure_is_reported_and_keeps_the_dialog(self):
+        d = adbtray.PairDialog()
+        d._scan_name, d._scan_pwd = "awm-123456", "ABCDEF"
+
+        def failing(cmd, timeout=10):
+            self.calls.append(list(cmd))
+            if cmd[:3] == ["adb", "mdns", "services"]:
+                return PAIRING_MDNS
+            if cmd[:2] == ["adb", "pair"]:
+                return "Failed: Wrong password or connection was dropped.\n"
+            return ""
+
+        finished = []
+        d.scan_finished.connect(finished.append)
+        with mock.patch.object(adbtray, "sh", side_effect=failing), \
+                mock.patch.object(adbtray, "notify"):
+            self.assertFalse(d.scan_watch_loop())
+        self.assertEqual(finished, [False])
+        self.assertNotEqual(d.result(), adbtray.QDialog.Accepted)
+        self.assertIn("Pairing failed", d.scan_status.text())
+        self.assertEqual(adbtray.cached_entries(), [])
+
+    def test_code_pairing_uses_the_paired_host_and_stays_open(self):
+        d = adbtray.PairDialog()
+        d.addr.setText("192.168.0.50:39999")
+        d.code.setText("123456")
+        with mock.patch.object(adbtray, "sh", side_effect=self.fake_sh), \
+                mock.patch.object(adbtray, "notify"):
+            d.pair()
+            self.assertTrue(wait_until(lambda: not d._pair_busy))
+        self.assertEqual(self.connects(), ["192.168.0.50:37555"])
+        self.assertNotEqual(d.result(), adbtray.QDialog.Accepted)
+        self.assertIn("Connected to SM A123", d.pair_status.text())
+        self.assertFalse(d.addr.isEnabled())       # success: inputs stay off
+        rows = adbtray.cached_entries()
+        self.assertEqual(rows[0][0], "NEWPHONE")
+
+    def test_code_pairing_success_closes_after_the_result(self):
+        d = adbtray.PairDialog()
+        d.addr.setText("192.168.0.50:39999")
+        d.code.setText("123456")
+        with mock.patch.object(adbtray.PairDialog, "PAIR_CLOSE_MS", 20), \
+                mock.patch.object(adbtray, "sh", side_effect=self.fake_sh), \
+                mock.patch.object(adbtray, "notify"):
+            d.pair()
+            self.assertTrue(wait_until(
+                lambda: d.result() == adbtray.QDialog.Accepted))
+        self.assertIn("Connected to SM A123", d.pair_status.text())
+
+    def test_code_pairing_failure_reports_the_adb_reason(self):
+        d = adbtray.PairDialog()
+        d.addr.setText("192.168.0.50:39999")
+        d.code.setText("000000")
+
+        def failing(cmd, timeout=10):
+            self.calls.append(list(cmd))
+            return ("Failed: Wrong password or connection was dropped.\n"
+                    if cmd[:2] == ["adb", "pair"] else "")
+
+        with mock.patch.object(adbtray, "sh", side_effect=failing), \
+                mock.patch.object(adbtray, "notify"):
+            d.pair()
+            self.assertTrue(wait_until(lambda: not d._pair_busy))
+        self.assertNotEqual(d.result(), adbtray.QDialog.Accepted)
+        self.assertIn("Pairing failed", d.pair_status.text())
+        self.assertIn("Wrong password", d.pair_status.text())
+        self.assertTrue(d.addr.isEnabled())     # failure: retry is possible
+
+
+class PairScanUxTests(unittest.TestCase):
+    """1.4: the scan starts on the scan tab, once, with a retry and a clock."""
+
+    def setUp(self):
+        ensure_qt_app()
+        self._lang = adbtray.S.data.get("lang")
+        adbtray.S.data["lang"] = "en"
+
+    def tearDown(self):
+        adbtray.S.data["lang"] = self._lang
+
+    def test_scan_starts_when_the_scan_tab_becomes_current_once(self):
+        d = adbtray.PairDialog(start_tab="code")
+        calls = []
+        d.start_scan = lambda new_creds=False: calls.append(new_creds)
+        d._tabs.setCurrentIndex(0)              # user opens Scan QR
+        self.assertEqual(calls, [False])
+        d._tabs.setCurrentIndex(1)
+        d._tabs.setCurrentIndex(0)
+        self.assertEqual(calls, [False])        # never restarts by itself
+
+    def test_retry_generates_fresh_credentials(self):
+        d = adbtray.PairDialog()
+        old = (d._scan_name, d._scan_pwd, d.scan_uri)
+        with mock.patch.object(d, "scan_watch_loop", return_value=False):
+            d.retry_scan()
+        self.assertNotEqual(old, (d._scan_name, d._scan_pwd, d.scan_uri))
+        self.assertIn(f"S:{d._scan_name};", d.scan_uri)
+
+    def test_countdown_is_visible(self):
+        d = adbtray.PairDialog()
+        d._scan_started = True
+        d._scan_deadline = time.time() + 65
+        d._tick_countdown()
+        self.assertIn("Time left", d.countdown.text())
+        self.assertRegex(d.countdown.text(), r"1:0[45]")
+
+    def test_failed_scan_shows_try_again(self):
+        d = adbtray.PairDialog()
+        d._on_scan_finished(False)
+        self.assertFalse(d.retry_btn.isHidden())
+
+
+class GuiThreadTests(unittest.TestCase):
+    """1.5: no adb/systemctl call runs on the Qt GUI thread."""
+
+    def setUp(self):
+        ensure_qt_app()
+        self._tray = adbtray._tray_ref
+        self._lang = adbtray.S.data.get("lang")
+        adbtray.S.data["lang"] = "en"
+
+    def tearDown(self):
+        adbtray._tray_ref = self._tray
+        adbtray.S.data["lang"] = self._lang
+
+    def test_readiness_runs_in_a_worker_and_lands_via_signal(self):
+        d = adbtray.PairDialog()
+        got = []
+        d.readiness_ready.connect(got.append)
+        threads = []
+
+        def fake_sh(cmd, timeout=10):
+            threads.append(threading.current_thread())
+            return "1\n"
+
+        dev = {"serial": "USB1", "state": "device", "model": "X", "usb": True}
+        with mock.patch.object(adbtray, "list_devices", return_value=[dev]), \
+                mock.patch.object(adbtray, "sh", side_effect=fake_sh):
+            d.refresh_readiness()
+            self.assertTrue(wait_until(lambda: got))
+        self.assertTrue(threads)
+        self.assertTrue(all(t is not threading.main_thread()
+                            for t in threads))
+        self.assertTrue(d.readiness.text())
+        self.assertTrue(any(ok is True for ok, _ar, _en in got[0]))
+
+    def test_pairing_find_runs_in_a_worker(self):
+        d = adbtray.PairDialog()
+        threads = []
+
+        def fake_mdns():
+            threads.append(threading.current_thread())
+            return []
+
+        with mock.patch.object(adbtray, "mdns_pairing_targets",
+                               side_effect=fake_mdns):
+            d.scan()
+            self.assertTrue(wait_until(lambda: d.find_btn.isEnabled()))
+        self.assertTrue(threads)
+        self.assertTrue(all(t is not threading.main_thread()
+                            for t in threads))
+        self.assertIn("Nothing found", d.pair_status.text())
+
+    def test_doctor_runs_in_a_worker(self):
+        t = adbtray.Tray()
+        seen = []
+
+        def fake_sh(cmd, timeout=10):
+            if cmd[:2] in (["adb", "version"], ["adb", "mdns"]):
+                seen.append((threading.current_thread(), list(cmd)))
+            return ""
+
+        with mock.patch.object(adbtray, "sh", side_effect=fake_sh), \
+                mock.patch.object(adbtray, "QMessageBox") as box:
+            t.doctor()
+            self.assertTrue(wait_until(lambda: box.information.called))
+        self.assertTrue(seen)
+        self.assertTrue(all(th is not threading.main_thread()
+                            for th, _cmd in seen))
+        self.assertIn(f"v{adbtray.__version__}",
+                      box.information.call_args[0][2])
+
+
+class ExcepthookTests(unittest.TestCase):
+    """1.6: a crash in any thread is written to the log, never swallowed."""
+
+    def setUp(self):
+        fd, self.log = tempfile.mkstemp(suffix=".log")
+        os.close(fd)
+        self._log_file = adbtray.LOG_FILE
+        adbtray.LOG_FILE = self.log
+        self._sys_hook = sys.excepthook
+        self._thread_hook = threading.excepthook
+        self._stderr = sys.stderr
+        sys.stderr = io.StringIO()
+
+    def tearDown(self):
+        adbtray.LOG_FILE = self._log_file
+        sys.excepthook = self._sys_hook
+        threading.excepthook = self._thread_hook
+        sys.stderr = self._stderr
+        os.unlink(self.log)
+
+    def logged(self):
+        with open(self.log, encoding="utf-8") as f:
+            return f.read()
+
+    def test_sys_hook_logs_and_still_prints_to_stderr(self):
+        adbtray.install_excepthooks()
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            sys.excepthook(*sys.exc_info())
+        self.assertIn("ValueError: boom", self.logged())
+        self.assertIn("uncaught exception", self.logged())
+        self.assertIn("ValueError: boom", sys.stderr.getvalue())
+
+    def test_thread_hook_logs_the_thread_name(self):
+        from types import SimpleNamespace
+        previous = mock.Mock()
+        threading.excepthook = previous
+        adbtray.install_excepthooks()
+        try:
+            raise RuntimeError("worker boom")
+        except RuntimeError:
+            tb = sys.exc_info()[2]
+        args = SimpleNamespace(
+            exc_type=RuntimeError, exc_value=RuntimeError("worker boom"),
+            exc_traceback=tb,
+            thread=SimpleNamespace(name="qr-scan"))
+        threading.excepthook(args)
+        self.assertIn("RuntimeError: worker boom", self.logged())
+        self.assertIn("qr-scan", self.logged())
+        previous.assert_called_once_with(args)   # default printing preserved
+
+
+class SettingsDialogTests(unittest.TestCase):
+    """2.1: grouped, complete, validated, and every field round-trips."""
+
+    def setUp(self):
+        ensure_qt_app()
+        self._data = dict(adbtray.S.data)
+        self._path = adbtray.S.path
+        fd, self.tmp = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        adbtray.S.path = self.tmp
+        self._tray = adbtray._tray_ref
+        adbtray._tray_ref = None
+        adbtray.S.data["lang"] = "en"
+
+    def tearDown(self):
+        adbtray.S.data = self._data
+        adbtray.S.path = self._path
+        adbtray._tray_ref = self._tray
+        if os.path.exists(self.tmp):
+            os.unlink(self.tmp)
+
+    def test_every_user_facing_key_is_in_the_dialog(self):
+        d = adbtray.SettingsDialog()
+        expected = set(adbtray.DEFAULT_SETTINGS) \
+            - adbtray.SettingsDialog.INTERNAL_KEYS
+        if not sys.platform.startswith("linux"):
+            expected -= {"capture_device", "capture_size", "capture_fps"}
+        self.assertEqual(set(d.fields), expected)
+        self.assertEqual(adbtray.SettingsDialog.INTERNAL_KEYS,
+                         {"dropzone_geometry", "aliases"})
+
+    def test_save_round_trips_every_field(self):
+        d = adbtray.SettingsDialog()
+        wanted = {}
+        for key, w in d.fields.items():
+            from PyQt5.QtWidgets import (QCheckBox, QComboBox, QSpinBox)
+            if isinstance(w, QCheckBox):
+                w.setChecked(not w.isChecked())
+                wanted[key] = w.isChecked()
+            elif isinstance(w, QSpinBox):
+                new = w.value() + 1 if w.value() < w.maximum() \
+                    else w.value() - 1
+                w.setValue(new)
+                wanted[key] = new
+            elif isinstance(w, QComboBox):
+                if w.count() > 1:
+                    w.setCurrentIndex((w.currentIndex() + 1) % w.count())
+                wanted[key] = w.currentData()
+            else:
+                value = {"desktop_size": "1280x720",
+                         "capture_size": "1280x720"}.get(
+                             key, "--max-fps 30")
+                w.setText(value)
+                wanted[key] = value
+        d.save()
+        self.assertEqual(d.result(), adbtray.QDialog.Accepted)
+        for key, value in wanted.items():
+            self.assertEqual(adbtray.S.get(key), value, key)
+
+    def test_invalid_virtual_display_blocks_save_without_a_notification(self):
+        d = adbtray.SettingsDialog()
+        before = adbtray.S.get("desktop_size")
+        d.fields["desktop_size"].setText("100x100")
+        with mock.patch.object(adbtray, "notify") as note:
+            d.save()
+        self.assertNotEqual(d.result(), adbtray.QDialog.Accepted)
+        self.assertIn("Invalid virtual display", d.error.text())
+        self.assertEqual(adbtray.S.get("desktop_size"), before)
+        note.assert_not_called()
+
+    def test_empty_virtual_display_warns_while_typing(self):
+        d = adbtray.SettingsDialog()
+        d.fields["desktop_size"].setText("")
+        self.assertIn("Invalid virtual display", d.error.text())
+
+    def test_invalid_saved_size_warns_on_open(self):
+        adbtray.S.data["desktop_size"] = ""
+        d = adbtray.SettingsDialog()
+        self.assertIn("Invalid virtual display", d.error.text())
+
+    def test_unsafe_desktop_flag_gets_a_visible_warning(self):
+        d = adbtray.SettingsDialog()
+        d.fields["scrcpy_args"].setText("--no-video")
+        self.assertIn("--no-video", d.conflict_note.text())
+        d.fields["scrcpy_args"].setText("--max-fps 30")
+        self.assertEqual(d.conflict_note.text(), "")
+
+    def test_watch_change_offers_a_restart_button(self):
+        with mock.patch.object(adbtray.sys, "platform", "linux"), \
+                mock.patch.object(adbtray.shutil, "which",
+                                  return_value="/bin/systemctl"):
+            d = adbtray.SettingsDialog()
+            self.assertTrue(d.restart_watch_btn.isHidden())
+            spin = d.fields["watch_interval_sec"]
+            spin.setValue(spin.value() + 5)
+            self.assertFalse(d.restart_watch_btn.isHidden())
+
+    def test_watch_restart_runs_in_a_worker(self):
+        threads = []
+        done = []
+
+        def fake_run(cmd, **kwargs):
+            threads.append(threading.current_thread())
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(adbtray.sys, "platform", "linux"), \
+                mock.patch.object(adbtray.shutil, "which",
+                                  return_value="/bin/systemctl"), \
+                mock.patch.object(adbtray.subprocess, "run",
+                                  side_effect=fake_run):
+            d = adbtray.SettingsDialog()
+            d.watch_restarted.connect(done.append)
+            spin = d.fields["watch_interval_sec"]
+            spin.setValue(spin.value() + 5)
+            d.restart_watch_service()
+            self.assertTrue(wait_until(lambda: done))
+        self.assertEqual(done, [True])
+        self.assertTrue(threads)
+        self.assertNotIn(threading.main_thread(), threads)
+        self.assertIn("new interval is live", d.restart_note.text())
+
+
+class RtlAndPairUiTests(unittest.TestCase):
+    """2.2/2.3: Arabic mirrors, the QR is crisp, the code field is digits."""
+
+    def setUp(self):
+        ensure_qt_app()
+        self._lang = adbtray.S.data.get("lang")
+
+    def tearDown(self):
+        adbtray.S.data["lang"] = self._lang
+        adbtray.apply_layout_direction()
+
+    def test_arabic_mirrors_every_dialog(self):
+        from PyQt5.QtCore import Qt
+        adbtray.S.data["lang"] = "ar"
+        adbtray.apply_layout_direction()
+        for d in (adbtray.SettingsDialog(), adbtray.PairDialog(),
+                  adbtray.AboutDialog(versions=["adb: 1"])):
+            self.assertEqual(d.layoutDirection(), Qt.RightToLeft,
+                             type(d).__name__)
+        adbtray.S.data["lang"] = "en"
+        adbtray.apply_layout_direction()
+        for d in (adbtray.SettingsDialog(), adbtray.PairDialog(),
+                  adbtray.AboutDialog(versions=["adb: 1"])):
+            self.assertEqual(d.layoutDirection(), Qt.LeftToRight)
+
+    @unittest.skipUnless(importlib.util.find_spec("qrcode"),
+                         "qrcode not installed")
+    def test_qr_is_crisp_on_an_integer_module_grid(self):
+        import qrcode
+        from PyQt5.QtGui import QColor
+        text = "WIFI:T:ADB;S:awm-123456;P:ABCDEF;;"
+        pm = adbtray.make_qr_pixmap(text)
+        self.assertIsNotNone(pm)
+        qr = qrcode.QRCode(border=4, box_size=1)
+        qr.add_data(text)
+        qr.make(fit=True)
+        n = len(qr.get_matrix())
+        self.assertEqual(pm.width(), pm.height())
+        self.assertEqual(pm.width() % n, 0)
+        scale = pm.width() // n
+        self.assertGreaterEqual(scale, 4)       # no blurry sub-pixel modules
+        self.assertTrue(240 <= pm.width() <= 320)
+        img = pm.toImage()
+        row = 4 * scale
+        first_black = next(x for x in range(img.width())
+                           if img.pixelColor(x, row) == QColor("black"))
+        self.assertEqual(first_black, 4 * scale)  # 4-module quiet zone
+
+    def test_qr_is_generated_in_memory(self):
+        import inspect
+        src = inspect.getsource(adbtray.make_qr_pixmap)
+        self.assertIn("BytesIO", src)
+        self.assertNotIn("gettempdir", src)
+
+    def test_code_field_only_accepts_six_digits(self):
+        from PyQt5.QtGui import QValidator
+        d = adbtray.PairDialog()
+        v = d.code.validator()
+        self.assertIsNotNone(v)
+        self.assertEqual(v.validate("12a456", 0)[0], QValidator.Invalid)
+        self.assertEqual(v.validate("1234567", 0)[0], QValidator.Invalid)
+        self.assertEqual(v.validate("123456", 0)[0], QValidator.Acceptable)
+
+
+class AboutAndEmptyStateTests(unittest.TestCase):
+    """2.4/2.5: About shows the real build; an empty menu leads to pairing."""
+
+    def setUp(self):
+        ensure_qt_app()
+        self._tray = adbtray._tray_ref
+        self._lang = adbtray.S.data.get("lang")
+        adbtray.S.data["lang"] = "en"
+
+    def tearDown(self):
+        adbtray._tray_ref = self._tray
+        adbtray.S.data["lang"] = self._lang
+
+    def test_about_shows_version_kind_and_tools(self):
+        d = adbtray.AboutDialog(versions=["adb: 1.0.41", "scrcpy: 3.3.3"])
+        self.assertIn(adbtray.__version__, d.summary_label.text())
+        self.assertIn("Install kind", d.summary_label.text())
+        self.assertIn(adbtray.install_kind(), d.summary_label.text())
+        self.assertIn("scrcpy: 3.3.3", d.versions.text())
+        self.assertEqual(d.versions.text(), "adb: 1.0.41<br>scrcpy: 3.3.3")
+        self.assertTrue(d.update_btn.isEnabled())
+
+    def test_empty_view_offers_an_enabled_add_device(self):
+        t = adbtray.Tray()
+        t.view = []
+        t.rebuild_device_items()
+        act = t.empty_add_action
+        self.assertTrue(act.isEnabled())
+        self.assertIn("Add a device", act.text())
+        self.assertEqual(t.header.text(), "No devices yet")
+
+    def test_notifications_have_one_app_name_and_no_mnemonics(self):
+        src = _read("tray", "adbtray.py")
+        self.assertNotIn("&&", src)
+        self.assertIn('"-a", APP_NAME', src)
+        self.assertIn('APP_NAME = "ADB Wireless Manager"', src)
+
+
+class ReleaseAutomationTests(unittest.TestCase):
+    """3.3: dependency floors stay, and the release workflow can dry-run."""
+
+    def test_dependabot_keeps_dependency_floors(self):
+        cfg = _read(".github", "dependabot.yml")
+        self.assertIn("versioning-strategy: increase-if-necessary", cfg)
+        pip = cfg[cfg.index("package-ecosystem: pip"):]
+        self.assertIn("increase-if-necessary", pip)
+
+    def test_release_workflow_has_a_non_publishing_dry_run(self):
+        wf = _read(".github", "workflows", "release.yml")
+        self.assertIn("workflow_dispatch:", wf)
+        self.assertIn("dry_run:", wf)
+        self.assertIn("Upload dry-run binaries", wf)
+        attach = wf[wf.index("- name: Attach to release"):]
+        self.assertIn("if: github.event_name == 'push'", attach)
+        self.assertIn("if: github.event_name == 'workflow_dispatch'",
+                      wf[wf.index("- name: Upload dry-run binaries"):])
+
+
+class WindowsParityTests(unittest.TestCase):
+    """3.1/3.2: the Windows CLI drops every link and keeps pauses; the
+    installer and uninstaller cover both shortcuts."""
+
+    def test_disconnect_drops_every_link_of_one_phone(self):
+        src = _read("scripts", "adbconnect.ps1")
+        self.assertIn("function Get-WirelessLinks", src)
+        self.assertIn("Get-WirelessLinks $serial $What", src)
+        self.assertIn('StartsWith("ADB-${want}-")', src)
+        self.assertIn("Get-TargetSerial $d.Serial", src)
+        body = src[src.index("function Invoke-Disconnect"):]
+        body = body[:body.index("\nfunction ", 10)]
+        # the all-device suspend loop is inside the 'all' branch only
+        self.assertLess(body.index("if ($What -eq 'all')"),
+                        body.index("foreach ($d in (Get-DeviceList))"))
+
+    def test_watch_keeps_paused_phones_off(self):
+        src = _read("scripts", "adbconnect.ps1")
+        self.assertIn("function Invoke-KeepPausedOff", src)
+        keep = src[src.index("function Invoke-KeepPausedOff"):]
+        keep = keep[:keep.index("\nfunction ", 10)]
+        self.assertIn("Get-Suspended", keep)
+        self.assertIn("adb disconnect $t", keep)
+        watch = src[src.index("function Invoke-WatchLoop"):]
+        watch = watch[:watch.index("\nfunction ", 10)]
+        self.assertIn("Invoke-KeepPausedOff", watch)
+
+    def test_installer_creates_start_menu_and_uninstaller_removes_both(self):
+        inst = _read("install.ps1")
+        self.assertIn(
+            "$programs = [Environment]::GetFolderPath('Programs')", inst)
+        self.assertIn("ADB Wireless Manager.lnk", inst)
+        self.assertIn("ADB Wireless Tray.lnk", inst)
+        un = _read("uninstall.ps1")
+        self.assertIn("ADB Wireless Manager.lnk", un)
+        self.assertIn("ADB Wireless Tray.lnk", un)
+        self.assertIn(r"adbtray\.py", un)
+        self.assertIn("Stop-Process", un)
+
+    def test_ci_and_run_tests_parse_the_new_installer(self):
+        ci = _read(".github", "workflows", "ci.yml")
+        self.assertIn("uninstall.ps1", ci)
+        runner = _read("tests", "run_tests.sh")
+        self.assertIn("install.ps1 uninstall.ps1", runner)
 
 
 def _shq(value):
