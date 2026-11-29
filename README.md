@@ -162,12 +162,20 @@ From the tray, click the icon. Every known device appears once, with its
 current transport. Use `Reconnect all`, or open a single offline device and
 choose `Reconnect now`.
 
+The panel icon is a phone with a status badge: green with the number of
+connected phones, amber while an operation runs, red when none is connected,
+grey when adb is missing. The menu header sums the state up
+("2 connected · 1 paused"), every phone has a status dot (green connected,
+amber waiting for you, blue paused by you, grey offline) and a title with its
+name, battery and link ("USB + Wi-Fi"), and every item carries its icon from
+your desktop's icon theme.
+
 The menu is laid out in fixed groups, so nothing moves between refreshes:
 
 | Part | Contents |
 |------|----------|
 | Devices | Online devices first, then ones waiting for you (unauthorized, offline transport), then saved offline ones - each group alphabetical |
-| A device's submenu | Screen: mirror, DeX desktop, screen off, screen on - Control: input only, phone keyboard settings - Capture: screenshot, recording - Device: info, rename, switch to wireless or disconnect |
+| A device's submenu | Screen: mirror, DeX desktop, full DeX via HDMI (Linux), screen off, screen on - Control: input only, phone keyboard settings - Capture: screenshot, recording - Device: info, rename, switch to wireless (or *Resume wireless* when you paused it) or disconnect |
 | Connect | Reconnect all, Add a device (USB cable, pairing code, QR), Disconnect all |
 | Apps | Install APK files, APK drop zone |
 | Update (only when a new release exists, shown first) | Update to vX.Y.Z and restart, What's new |

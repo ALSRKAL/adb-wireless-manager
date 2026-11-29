@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QMenu, QMessageBox, QProgressBar, QPushButton,
                              QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-__version__ = "15.1.0"
+__version__ = "15.2.0"
 REPO = "ALSRKAL/adb-wireless-manager"
 REPO_URL = f"https://github.com/{REPO}"
 
@@ -2260,6 +2260,227 @@ def make_icon(color, label="", outline=None):
     return icon
 
 
+# --- Look: status icon, menu icons, status dots -----------------------------
+# The panel icon is a phone outline in the panel's own contrast colour with a
+# status badge in the corner: green with the number of connected phones,
+# amber while an operation runs, red when none is connected, grey when adb
+# is missing. Drawn at two sizes so it stays sharp on high-DPI panels.
+STATUS_COLORS = {"ok": "#22c55e", "busy": "#f59e0b", "none": "#ef4444",
+                 "missing": "#9ca3af"}
+DOT_COLORS = {"online": "#22c55e", "waiting": "#f59e0b", "paused": "#60a5fa",
+              "offline": "#9ca3af"}
+
+
+def tray_status(view, adb_ok=True, busy=False):
+    """(kind, count) the panel icon shows. Pure."""
+    if not adb_ok:
+        return "missing", 0
+    if busy:
+        return "busy", 0
+    online = sum(1 for r in view or () if r.get("online"))
+    return ("ok", online) if online else ("none", 0)
+
+
+def _draw_status(size, kind, count, dark):
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    u = size / 64.0
+    ink = QColor("#f8fafc" if dark else "#1f2937")
+    pen = QPen(ink)
+    pen.setWidthF(4.2 * u)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    # phone body and speaker slot
+    p.drawRoundedRect(QRect(int(14 * u), int(4 * u), int(28 * u),
+                            int(48 * u)), 6 * u, 6 * u)
+    p.drawLine(int(24 * u), int(10 * u), int(32 * u), int(10 * u))
+    # status badge, ringed in the panel colour so it reads on any wallpaper
+    badge = QRect(int(30 * u), int(30 * u), int(32 * u), int(32 * u))
+    p.setBrush(QColor(STATUS_COLORS.get(kind, STATUS_COLORS["missing"])))
+    ring = QPen(QColor("#111827" if dark else "#ffffff"))
+    ring.setWidthF(3 * u)
+    p.setPen(ring)
+    p.drawEllipse(badge)
+    text = {"ok": str(count) if count < 10 else "9+", "busy": "\u2026",
+            "none": "0", "missing": "!"}.get(kind, "")
+    if text:
+        f = QFont()
+        f.setBold(True)
+        f.setPixelSize(int((20 if len(text) == 1 else 15) * u))
+        p.setFont(f)
+        p.setPen(QPen(QColor("white")))
+        p.drawText(badge, Qt.AlignCenter, text)
+    p.end()
+    return pm
+
+
+def status_icon(kind, count=0):
+    dark = system_is_dark()
+    key = ("status", kind, count, dark)
+    if key not in _icon_cache:
+        icon = QIcon()
+        for size in (32, 64, 128):
+            icon.addPixmap(_draw_status(size, kind, count, dark))
+        _icon_cache[key] = icon
+    return _icon_cache[key]
+
+
+def dot_icon(state):
+    """Small coloured dot for a device row: online/waiting/paused/offline."""
+    key = ("dot", state)
+    if key not in _icon_cache:
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(DOT_COLORS.get(state, DOT_COLORS["offline"])))
+        p.drawEllipse(8, 8, 16, 16)
+        p.end()
+        _icon_cache[key] = QIcon(pm)
+    return _icon_cache[key]
+
+
+# Standard freedesktop icon names, first one the theme has wins. Missing
+# icons simply leave the item without one - never a broken image.
+MENU_ICONS = {
+    "mirror": ("video-display", "computer"),
+    "dex": ("computer", "video-display"),
+    "dex_hdmi": ("video-display", "camera-video"),
+    "screen_off": ("system-lock-screen", "display-brightness-symbolic"),
+    "screen_on": ("display-brightness-symbolic", "weather-clear"),
+    "input": ("input-keyboard", "input-mouse"),
+    "kbd_settings": ("preferences-desktop-keyboard", "input-keyboard"),
+    "screenshot": ("camera-photo", "applets-screenshooter"),
+    "record": ("media-record",),
+    "info": ("dialog-information", "help-about"),
+    "rename": ("document-edit", "accessories-text-editor"),
+    "to_wireless": ("network-wireless",),
+    "disconnect": ("network-offline", "media-eject"),
+    "reconnect_now": ("view-refresh",),
+    "forget": ("edit-delete", "user-trash"),
+    "reconnect_all": ("view-refresh",),
+    "add_device": ("list-add",),
+    "usb_connect": ("drive-removable-media", "media-removable"),
+    "pair_code": ("dialog-password", "network-wireless"),
+    "pair_qr": ("camera-web", "camera-photo"),
+    "disconnect_all": ("network-offline",),
+    "install_apk": ("system-software-install", "package-x-generic"),
+    "drop_zone": ("document-open", "folder"),
+    "settings": ("preferences-system", "emblem-system"),
+    "doctor": ("utilities-system-monitor", "system-run"),
+    "open_log": ("text-x-generic", "accessories-text-editor"),
+    "check_updates": ("software-update-available", "view-refresh"),
+    "update_now": ("software-update-urgent", "software-update-available"),
+    "whats_new": ("help-about", "dialog-information"),
+    "quit": ("application-exit", "system-shutdown"),
+}
+
+
+COMMON_ICON_THEMES = ("Yaru", "Adwaita", "breeze", "Papirus", "elementary",
+                      "Humanity", "gnome")
+
+
+def desktop_icon_theme(run=subprocess.run, exists=os.path.isdir):
+    """The desktop's icon theme when Qt does not know it (qt5ct without a
+    theme, a bare session): GNOME's setting first, then a common theme."""
+    try:
+        out = run(["gsettings", "get", "org.gnome.desktop.interface",
+                   "icon-theme"], capture_output=True, text=True,
+                  timeout=3).stdout.strip().strip("'\"")
+        if out:
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for name in COMMON_ICON_THEMES:
+        for base in ("/usr/share/icons", os.path.expanduser("~/.icons"),
+                     os.path.expanduser("~/.local/share/icons")):
+            if exists(os.path.join(base, name)):
+                return name
+    return ""
+
+
+def ensure_icon_theme():
+    """Give Qt an icon theme so menu items get their icons. Never raises."""
+    if IS_WINDOWS or IS_MACOS:
+        return
+    try:
+        if QIcon.themeName() and QIcon.themeName() != "hicolor":
+            return
+        name = desktop_icon_theme()
+        if name:
+            QIcon.setThemeName(name)
+        if not QIcon.fallbackThemeName():
+            QIcon.setFallbackThemeName("hicolor")
+    except Exception:
+        pass
+
+
+def theme_icon(key):
+    for name in MENU_ICONS.get(key, ()):
+        icon = QIcon.fromTheme(name)
+        if not icon.isNull():
+            return icon
+    return QIcon()
+
+
+def link_text(row, paused=False):
+    """'USB + Wi-Fi' style link tag; tells when wireless is paused."""
+    usb, net = bool(row.get("usb_target")), bool(row.get("net_target"))
+    if usb and net:
+        text = "USB + Wi-Fi"
+    elif usb:
+        text = "USB"
+    elif net:
+        text = "Wi-Fi"
+    else:
+        text = ""
+    if paused and not net:
+        extra = tr("اللاسلكي موقوف", "Wi-Fi paused")
+        text = f"{text} \u00b7 {extra}" if text else extra
+    return text
+
+
+def device_title(row, paused=False):
+    """Menu title of a device: name, battery, link."""
+    parts = [row.get("label") or row.get("serial") or "?"]
+    if row.get("battery") is not None:
+        parts.append(f"{row['battery']}%")
+    link = link_text(row, paused)
+    if link:
+        parts.append(link)
+    return "   \u00b7   ".join(parts)
+
+
+def menu_summary(view, suspended=()):
+    """Header line: '2 connected · 1 paused · 1 offline'. Pure."""
+    paused_set = {norm_serial(x) for x in suspended}
+    online = waiting = paused = offline = 0
+    for r in view or ():
+        if r.get("online"):
+            online += 1
+        elif r.get("state") in ("unauthorized", "offline"):
+            waiting += 1
+        elif norm_serial(r.get("serial")) in paused_set or r.get("suspended"):
+            paused += 1
+        else:
+            offline += 1
+    bits = []
+    if online:
+        bits.append(tr(f"{online} متصل", f"{online} connected"))
+    if waiting:
+        bits.append(tr(f"{waiting} ينتظر", f"{waiting} waiting"))
+    if paused:
+        bits.append(tr(f"{paused} موقوف", f"{paused} paused"))
+    if offline:
+        bits.append(tr(f"{offline} غير متصل", f"{offline} offline"))
+    if not bits:
+        return tr("لا توجد أجهزة بعد", "No devices yet")
+    return "  \u00b7  ".join(bits)
+
+
 # --- Automatic reconnection -------------------------------------------------
 # Every dropped wireless link comes back by itself, whatever dropped it
 # (network, sleep, adb server restart, phone reboot, IP change), unless the
@@ -2913,8 +3134,10 @@ def device_menu_sections(row, linux=None):
                             "Full DeX via HDMI capture"))] if linux else []
     link = []
     if not row.get("net_target") and row.get("usb_target"):
-        link.append(("to_wireless", tr("تحويل إلى اتصال لاسلكي",
-                                       "Switch to wireless")))
+        link.append(("to_wireless",
+                     tr("استئناف الاتصال اللاسلكي", "Resume wireless")
+                     if row.get("paused") else
+                     tr("تحويل إلى اتصال لاسلكي", "Switch to wireless")))
     if row.get("net_target"):
         link.append(("disconnect", tr("فصل مؤقت", "Disconnect")))
     return [
@@ -3002,7 +3225,7 @@ class Tray(QSystemTrayIcon):
 
         self.setContextMenu(self.menu)
         self.activated.connect(self.on_activated)
-        self.setIcon(make_icon(C_GRAY, "!"))
+        self.setIcon(status_icon("busy"))
         self.setToolTip("ADB Wireless: scanning...")
 
         self.menu.aboutToHide.connect(self.on_menu_hidden)
@@ -3049,10 +3272,11 @@ class Tray(QSystemTrayIcon):
             key, label = item[0], item[1]
             if len(item) > 2:
                 sub = QMenu(label, menu)
+                sub.setIcon(theme_icon(key))
                 self._fill(sub, item[2], handlers)
                 menu.addMenu(sub)
                 continue
-            act = menu.addAction(label)
+            act = menu.addAction(theme_icon(key), label)
             fn = handlers.get(key)
             if fn is not None:
                 act.triggered.connect(lambda _=False, f=fn: f())
@@ -3405,16 +3629,29 @@ class Tray(QSystemTrayIcon):
         self.run_job(job)
 
     def restart_app(self):
-        """Start the updated app in place of this one."""
+        """Start the updated app as a NEW process, then leave.
+
+        Not exec: an exec'd tray keeps its process id, re-registers the very
+        same StatusNotifierItem name the panel just saw vanish, and GNOME's
+        AppIndicator host dropped it - the icon was gone after an update.
+        The new process retries the single-instance lock while this one
+        quits (see main).
+        """
         argv = restart_argv()
         log(f"restarting: {argv}")
-        if IS_WINDOWS:
-            subprocess.Popen(argv, creationflags=0x00000008)
-            QApplication.quit()
+        try:
+            if IS_WINDOWS:
+                subprocess.Popen(argv, creationflags=0x00000008)
+            else:
+                subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        except OSError as exc:
+            log(f"restart failed, staying up: {exc!r}")
             return
-        # exec keeps nothing open: the single-instance socket is not
-        # inheritable, so the new process can take the lock at once
-        os.execv(argv[0], argv)
+        self.hide()
+        QApplication.quit()
 
     def on_menu_hidden(self):
         if getattr(self, "pending_static", False):
@@ -3450,11 +3687,11 @@ class Tray(QSystemTrayIcon):
         online = [r for r in self.view if r["online"]]
         wireless = [r for r in online if r["net_target"]]
 
+        kind, count = tray_status(self.view, bool(shutil.which("adb")))
+        self.setIcon(status_icon(kind, count))
         if not shutil.which("adb"):
-            self.setIcon(make_icon(C_GRAY, "!"))
             self.setToolTip(tr("adb غير مثبت", "adb is not installed"))
         elif online:
-            self.setIcon(make_icon(C_GREEN, str(len(online))))
             tip = "\n".join(
                 f"{r['label']} - {r['target']}" +
                 (f"  {r['battery']}%" if r["battery"] is not None else "")
@@ -3463,7 +3700,6 @@ class Tray(QSystemTrayIcon):
                 tr(f"متصل ({len(wireless)} لاسلكي):\n{tip}",
                    f"Connected ({len(wireless)} wireless):\n{tip}"))
         else:
-            self.setIcon(make_icon(C_RED, "0"))
             self.setToolTip(tr("لا توجد أجهزة متصلة", "No devices connected"))
 
         # Loss detection keys on the hardware serial, not on the transport
@@ -3524,7 +3760,7 @@ class Tray(QSystemTrayIcon):
             else:
                 offline.append(r)
 
-        self.header.setText(tr("الأجهزة", "Devices"))
+        self.header.setText(menu_summary(self.view, self.suspended))
 
         if not rows:
             a = self.menu.addAction(tr("لا توجد أجهزة", "No devices"))
@@ -3532,8 +3768,9 @@ class Tray(QSystemTrayIcon):
             self._add(a)
 
         for r in online:
-            bat = f"  {r['battery']}%" if r["battery"] is not None else ""
-            sub = QMenu(f"{r['label']}{bat}  [{r['tag']}]", self.menu)
+            paused = norm_serial(r["serial"]) in self.suspended
+            sub = QMenu(device_title(r, paused), self.menu)
+            sub.setIcon(dot_icon("online"))
             a = self.menu.addMenu(sub)
             target, label = r["target"], r["label"]
             usb, net = r["usb_target"], r["net_target"]
@@ -3559,7 +3796,8 @@ class Tray(QSystemTrayIcon):
                 "disconnect": lambda t=net, s_=r["serial"]:
                     self.drop_one(t, s_),
             }
-            for n, (title, items) in enumerate(device_menu_sections(r)):
+            for n, (title, items) in enumerate(
+                    device_menu_sections(dict(r, paused=paused))):
                 if n:
                     sub.addSeparator()
                 self._fill(sub, items, handlers)
@@ -3574,21 +3812,30 @@ class Tray(QSystemTrayIcon):
                 "offline": tr("الاتصال معلّق - أعد التوصيل",
                               "transport offline - reconnect it"),
             }.get(r["state"], r["state"])
-            a = self.menu.addAction(f"{r['label']} - {explain}")
+            a = self.menu.addAction(dot_icon("waiting"),
+                                    f"{r['label']}   \u00b7   {explain}")
             a.setEnabled(False)
             self._add(a)
 
         for r in offline:
             target = r["known_target"]
-            state_txt = tr("موقوف بواسطتك", "paused by you") if r["suspended"] \
-                else tr("غير متصل", "offline")
-            sub = QMenu(f"{r['label']} - {state_txt} ({target})", self.menu)
+            state_txt = tr("موقوف بطلبك", "paused by you") if r["suspended"] \
+                else tr("غير متصل - يعيد الاتصال تلقائيًا",
+                        "offline - reconnecting automatically") \
+                if S.get("auto_reconnect") else tr("غير متصل", "offline")
+            sub = QMenu(f"{r['label']}   \u00b7   {state_txt}", self.menu)
+            sub.setIcon(dot_icon("paused" if r["suspended"] else "offline"))
             a = self.menu.addMenu(sub)
-            sub.addAction(tr("إعادة الاتصال الآن", "Reconnect now"))\
+            hint = sub.addAction(target)
+            hint.setEnabled(False)
+            sub.addSeparator()
+            sub.addAction(theme_icon("reconnect_now"),
+                          tr("إعادة الاتصال الآن", "Reconnect now"))\
                 .triggered.connect(
                     lambda _, tt=target, ss=r["serial"]:
                         self.reconnect_one(tt, ss))
-            sub.addAction(tr("حذف من المحفوظات", "Forget device"))\
+            sub.addAction(theme_icon("forget"),
+                          tr("حذف من المحفوظات", "Forget device"))\
                 .triggered.connect(lambda _, tt=target: self.remove_saved(tt))
             self._add(a)
 
@@ -3624,7 +3871,7 @@ class Tray(QSystemTrayIcon):
         self.busy = busy
         self._busy_deadline = time.time() + timeout if busy else 0.0
         if busy:
-            self.setIcon(make_icon(C_YELLOW, "..."))
+            self.setIcon(status_icon("busy"))
             self.setToolTip(hint or tr("جارٍ العمل...",
                                        "Working..."))
 
@@ -3635,6 +3882,8 @@ class Tray(QSystemTrayIcon):
         self._busy_deadline = 0.0
         self._busy_owner = None
         self.run_queued()
+        if not self.busy:
+            self.kick_refresh()     # swap the amber badge back at once
 
     def run_queued(self):
         q = self._queued
@@ -4107,6 +4356,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    ensure_icon_theme()
     app.setApplicationName("adb-wireless-manager")
 
     log(f"starting v{__version__} (pid={os.getpid()})")

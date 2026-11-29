@@ -3,6 +3,38 @@
 Every release is listed here, newest first. The section for a version is
 also the text of its GitHub release, so the tray's "What's new" shows it.
 
+## 15.2.0 - 2026-11-30
+
+### Fixed: the tray icon vanished after an update (Linux)
+
+- The update restart replaced the program inside the same process. The
+  same process id re-registered the very same panel name the panel had just
+  seen vanish, and GNOME's AppIndicator host dropped it - the tray kept
+  running with no icon. Updates now start the new version as a separate
+  process and the old one quits.
+
+### A clearer tray
+
+- New panel icon: a phone with a status badge - green with the number of
+  connected phones, amber while working, red with none, grey when adb is
+  missing. Sharp on high-DPI panels, readable on light and dark ones.
+- The menu header sums the state up ("2 connected · 1 paused").
+- Every phone has a status dot (connected, waiting, paused, offline) and a
+  clear title: name · battery · "USB + Wi-Fi"; a phone on USB whose wireless
+  you paused says so and offers "Resume wireless".
+- Every menu item has its system icon. The tray now adopts the desktop's
+  icon theme when Qt has none (qt5ct without a theme gave no icons at all).
+- Offline phones say they are reconnecting automatically.
+
+### إصلاح وتحسين الأيقونة
+
+- إصلاح اختفاء الأيقونة من الشريط بعد التحديث على لينكس: صار التحديث يشغّل
+  النسخة الجديدة كعملية مستقلة.
+- أيقونة جديدة: هاتف مع شارة حالة (أخضر بعدد الأجهزة المتصلة، كهرماني أثناء
+  العمل، أحمر عند عدم وجود أجهزة، رمادي عند غياب adb).
+- رأس القائمة يلخّص الحالة، ولكل هاتف نقطة حالة وعنوان واضح (الاسم · البطارية
+  · نوع الاتصال)، ولكل عنصر أيقونته من سمة سطح المكتب.
+
 ## 15.1.0 - 2026-11-30
 
 ### Always reconnects - unless you disconnected it

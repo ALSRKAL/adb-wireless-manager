@@ -2623,6 +2623,108 @@ class AutoReconnectTests(unittest.TestCase):
                     os.close(fd)
 
 
+class TrayLookTests(unittest.TestCase):
+    """Panel icon state, menu header, device titles, icons on every item."""
+
+    def setUp(self):
+        self._lang = adbtray.S.data.get("lang")
+        adbtray.S.data["lang"] = "en"
+
+    def tearDown(self):
+        adbtray.S.data["lang"] = self._lang
+
+    def test_tray_status(self):
+        on = {"online": True}
+        off = {"online": False}
+        self.assertEqual(adbtray.tray_status([on, on, off]), ("ok", 2))
+        self.assertEqual(adbtray.tray_status([off]), ("none", 0))
+        self.assertEqual(adbtray.tray_status([on], adb_ok=False),
+                         ("missing", 0))
+        self.assertEqual(adbtray.tray_status([on], busy=True), ("busy", 0))
+
+    def test_menu_summary(self):
+        view = [{"online": True, "serial": "A"},
+                {"online": True, "serial": "B"},
+                {"online": False, "state": "unauthorized", "serial": "C"},
+                {"online": False, "state": None, "serial": "D"},
+                {"online": False, "state": None, "serial": "E"}]
+        self.assertEqual(adbtray.menu_summary(view, {"d"}),
+                         "2 connected  \u00b7  1 waiting  \u00b7  "
+                         "1 paused  \u00b7  1 offline")
+        self.assertEqual(adbtray.menu_summary([]), "No devices yet")
+
+    def test_device_title_and_link(self):
+        row = {"label": "S24", "battery": 80, "usb_target": "U",
+               "net_target": "N"}
+        self.assertEqual(adbtray.device_title(row),
+                         "S24   \u00b7   80%   \u00b7   USB + Wi-Fi")
+        usb_paused = {"label": "Note20", "battery": None, "usb_target": "U",
+                      "net_target": ""}
+        self.assertEqual(adbtray.link_text(usb_paused, paused=True),
+                         "USB \u00b7 Wi-Fi paused")
+        self.assertEqual(adbtray.link_text(usb_paused), "USB")
+
+    def test_paused_usb_phone_offers_resume(self):
+        secs = adbtray.device_menu_sections(
+            {"usb_target": "U", "net_target": "", "paused": True},
+            linux=False)
+        self.assertEqual(dict(secs[-1][1])["to_wireless"], "Resume wireless")
+
+    def test_every_menu_key_has_an_icon(self):
+        keys = []
+        for _, items in adbtray.main_menu_sections("v9.9.9"):
+            for it in items:
+                keys.append(it[0])
+                keys += [c[0] for c in (it[2] if len(it) > 2 else [])]
+        for usb, net in (("U", ""), ("U", "N")):
+            for _, items in adbtray.device_menu_sections(
+                    {"usb_target": usb, "net_target": net}, linux=True):
+                keys += [i[0] for i in items]
+        missing = sorted(set(keys) - set(adbtray.MENU_ICONS))
+        self.assertEqual(missing, [])
+
+    def test_status_icon_draws_every_state(self):
+        ensure_qt_app()
+        for kind, count in (("ok", 3), ("ok", 12), ("busy", 0),
+                            ("none", 0), ("missing", 0)):
+            icon = adbtray.status_icon(kind, count)
+            self.assertFalse(icon.isNull(), kind)
+            self.assertGreaterEqual(len(icon.availableSizes()), 3)
+        self.assertFalse(adbtray.dot_icon("paused").isNull())
+
+    def test_icon_theme_is_found_when_qt_has_none(self):
+        gs = mock.Mock(return_value=mock.Mock(stdout="'Yaru'\n"))
+        self.assertEqual(adbtray.desktop_icon_theme(run=gs), "Yaru")
+        none = mock.Mock(return_value=mock.Mock(stdout=""))
+        self.assertEqual(
+            adbtray.desktop_icon_theme(
+                run=none, exists=lambda p: p.endswith("/Adwaita")),
+            "Adwaita")
+        broken = mock.Mock(side_effect=OSError)
+        self.assertEqual(adbtray.desktop_icon_theme(
+            run=broken, exists=lambda p: False), "")
+
+    def test_restart_spawns_a_new_process_never_exec(self):
+        """exec kept the pid, and GNOME dropped the re-registered icon."""
+        src = _read("tray", "adbtray.py")
+        body = src[src.index("    def restart_app(self):"):]
+        body = body[:body.index("\n    def ", 10)]
+        self.assertNotIn("os.execv(", body)
+        self.assertIn("subprocess.Popen(argv", body)
+        t = adbtray.Tray.__new__(adbtray.Tray)
+        t.hide = mock.Mock()
+        with mock.patch.object(adbtray, "IS_WINDOWS", False), \
+             mock.patch("subprocess.Popen") as pop, \
+             mock.patch.object(adbtray, "QApplication") as qa, \
+             mock.patch.object(adbtray, "log"), \
+             mock.patch("os.execv") as execv:
+            t.restart_app()
+        pop.assert_called_once()
+        self.assertTrue(pop.call_args.kwargs.get("start_new_session"))
+        qa.quit.assert_called_once()
+        execv.assert_not_called()
+
+
 class MenuLayoutTests(unittest.TestCase):
     """The tray menu is built from ordered data, not added ad hoc."""
 
