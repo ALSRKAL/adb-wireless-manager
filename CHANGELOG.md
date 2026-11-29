@@ -3,6 +3,18 @@
 Every release is listed here, newest first. The section for a version is
 also the text of its GitHub release, so the tray's "What's new" shows it.
 
+## 15.0.1 - 2026-11-30
+
+- Fixed: a phone could appear twice in the tray, once of them offline. adb
+  can name a re-advertised wireless link with a space
+  (`adb-SERIAL-xyz (2)._adb-tls-connect._tcp`); every device-list parser
+  (tray, bash and Windows CLI) split rows on blanks and turned that into a
+  second, offline device. Rows are now cut at the state word, so the link is
+  recognised as the same phone - which also lets dual transport see it.
+- إصلاح: كان الهاتف قد يظهر مرتين في الأيقونة إحداهما «غير متصل»، لأن adb
+  يعطي أحيانًا اسم الاتصال اللاسلكي مسافة في وسطه. الآن يُقرأ الاسم كاملًا
+  ويُعرَف أنه الهاتف نفسه.
+
 ## 15.0.0 - 2026-11-29
 
 ### Samsung DeX on the laptop

@@ -12,7 +12,7 @@
 set -uo pipefail
 IFS=$'\n\t'
 
-readonly VERSION="15.0.0"
+readonly VERSION="15.0.1"
 readonly SCRIPT_NAME="${0##*/}"
 # absolute path, so a detached failover supervisor can re-run this script
 _SP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)
@@ -424,8 +424,19 @@ mdns_entries() { # "serial<TAB>ip:port" for each discovered paired device
 # ------------------------------------------------------------------------------
 # 5) DEVICE LAYER
 # ------------------------------------------------------------------------------
+adb_rows() { # -> "name<TAB>state" per transport
+    # Plain `adb devices` separates the two with a TAB, and a name can hold a
+    # space ("adb-SERIAL-xyz (2)._adb-tls-connect._tcp"): splitting on blanks
+    # turned that into a second, offline device. Never split on blanks.
+    adbc devices 2>>"$LOG_FILE" | awk -F'\t' 'NR>1 && NF>=2 && $1 != "" {print $1"\t"$2}'
+}
+
+ready_targets() { # -> names of transports in state "device"
+    adb_rows | awk -F'\t' '$2 == "device" {print $1}'
+}
+
 usb_serials() {
-    adbc devices 2>>"$LOG_FILE" | awk 'NR>1 && NF>=2 && $1 !~ /:|_adb-tls-/ {print $1"\t"$2}'
+    adb_rows | awk -F'\t' '$1 !~ /:|_adb-tls-/ {print $1"\t"$2}'
 }
 
 resolve_label() { # target fallback -> the device's real model when it answers
@@ -438,12 +449,22 @@ resolve_label() { # target fallback -> the device's real model when it answers
 
 device_label() { # model / product for nicer output
     local s="$1" label
-    label=$(adbc devices -l 2>>"$LOG_FILE" | awk -v s="$s" '$1==s{for(i=1;i<=NF;i++) if($i ~ /^model:/){sub("model:","",$i); print $i; exit}}')
+    # `devices -l` pads with blanks: the state word ends the (maybe spaced) name
+    label=$(adbc devices -l 2>>"$LOG_FILE" | awk -v s="$s" '
+        NR > 1 {
+            for (i = 2; i <= NF; i++)
+                if ($i ~ /^(device|offline|unauthorized|bootloader|recovery|sideload|rescue|authorizing|connecting|host|unknown)$/) break
+            name = $1
+            for (j = 2; j < i; j++) name = name " " $j
+            if (name != s) next
+            for (; i <= NF; i++)
+                if ($i ~ /^model:/) { sub("model:", "", $i); print $i; exit }
+        }')
     printf '%s' "${label:-unknown}"
 }
 
 state_of() { # exact adb state string for a serial/target
-    adbc devices 2>>"$LOG_FILE" | awk -v s="$1" '$1==s{print $2; exit}'
+    adb_rows | awk -F'\t' -v s="$1" '$1 == s {print $2; exit}'
 }
 
 is_ready() { # adb lists the target as usable (says nothing about responsiveness)
@@ -725,7 +746,7 @@ device_links() { # target -> "usb<TAB>wifi" of the same physical phone
             s=$(serial_of_target "$t")
             [[ "$s" == "$hw" ]] || continue
             if is_net_transport "$t"; then wifi="$t"; else usb="$t"; fi
-        done < <(adbc devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+        done < <(ready_targets)
     fi
     printf '%s\t%s' "$usb" "$wifi"
 }
@@ -1304,7 +1325,7 @@ action_links() { # one row per physical phone: its USB and wireless links
         log INFO "$(t links_row "$(resolve_label "$t" "$t")" "${usb:--}" \
             "${wifi:--}" "$pick" "$TRANSPORT")"
         n=$((n + 1))
-    done < <(adbc devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+    done < <(ready_targets)
     (( n > 0 )) || { log WARN "$(t none_conn)"; return 1; }
 }
 
@@ -1339,7 +1360,7 @@ input_target() { # [want] -> the device the toggle should use
         printf '%s' "$ADBC_INPUT_TARGET"; return 0
     fi
     local devs
-    devs=$(adbc devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+    devs=$(ready_targets)
     # one wireless device wins, so a cable on the same phone never confuses it
     if [[ "$(grep -c ':' <<<"$devs" || true)" == 1 ]]; then
         grep ':' <<<"$devs"; return 0
@@ -1466,8 +1487,7 @@ action_screen() { # mode [target|all] - screen off/on for one or all devices
     local mode="$1" what="${2:-all}" target
     if [[ "$what" == "all" ]]; then
         local targets
-        targets=$(adbc devices 2>/dev/null \
-            | awk 'NR>1 && $2=="device" {print $1}')
+        targets=$(ready_targets)
         [[ -z "$targets" ]] && { log WARN "$(t none_conn)"; return 1; }
         while IFS= read -r target; do
             [[ -z "$target" ]] && continue
@@ -1676,8 +1696,7 @@ action_disconnect() { # suspends affected devices until the user reconnects
             [[ -z "$target" ]] && continue
             serial=$(serial_of_target "$target")
             [[ -n "$serial" ]] && suspend_add "$serial"
-        done < <(adbc devices 2>/dev/null \
-            | awk 'NR>1 && $2=="device" && $1 ~ /:/ {print $1}')
+        done < <(ready_targets | grep ':')
         adbc disconnect >/dev/null 2>&1
         log OK "$(t disc "all")"
     else
