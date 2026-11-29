@@ -1,2 +1,2 @@
-PyQt5>=5.15
+PyQt5>=5.15.11
 qrcode[pil]>=7.4
