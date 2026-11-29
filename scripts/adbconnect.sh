@@ -1928,7 +1928,8 @@ if $LOCK_REQUIRED; then
     fi
 fi
 
-# shellcheck disable=SC2317
+# invoked through `trap cleanup EXIT`, which shellcheck cannot follow
+# shellcheck disable=SC2317,SC2329
 cleanup() { printf '%s' "$NC"; }
 trap cleanup EXIT
 trap 'printf "\n"; log WARN "interrupted"; exit 130' INT TERM
