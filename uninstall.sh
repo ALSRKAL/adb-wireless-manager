@@ -4,6 +4,9 @@ set -uo pipefail
 
 echo "=== Removing ADB Wireless Manager ==="
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/adbtray.desktop" && echo "  removed tray autostart"
+rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/awm-tray.desktop" \
+      "${XDG_DATA_HOME:-$HOME/.local/share}/applications/awm-dex.desktop" \
+    && echo "  removed app-menu entries"
 systemctl --user disable --now adbwatch.service >/dev/null 2>&1 \
     && echo "  stopped watch service"
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/adbwatch.service"

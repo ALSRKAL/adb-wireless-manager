@@ -1,7 +1,7 @@
 # ==============================================================================
-#  ADB Wireless Manager - Windows CLI  v14.1.0
+#  ADB Wireless Manager - Windows CLI  v14.3.0
 #  connect / reconnect / list / disconnect / pair / watch / doctor /
-#  screen-off / screen-on
+#  screen-off / screen-on / input / desktop / links
 #  Prefers Android 11+ wireless debugging over mDNS; the classic 'adb tcpip'
 #  path is a fallback only, because it restarts adbd and switches the phone's
 #  Wireless-debugging toggle off.
@@ -12,7 +12,8 @@
 param(
     [Parameter(Position = 0)]
     [ValidateSet('connect', 'reconnect', 'r', 'list', 'l', 'disconnect',
-                 'pair', 'watch', 'doctor', 'help', 'screen-off', 'screen-on')]
+                 'pair', 'watch', 'doctor', 'help', 'screen-off', 'screen-on',
+                 'input', 'desktop', 'dex', 'links')]
     [string]$Command = 'connect',
 
     [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
@@ -21,7 +22,15 @@ param(
     [int]$Port = 5555,
     [int]$Retries = 3,
     [int]$WatchInterval = 20,
-    [switch]$NoScrcpy
+    [switch]$NoScrcpy,
+    [bool]$LowLatency = $true,
+    [switch]$HidMode,
+    [switch]$Otg,
+    [ValidateSet('auto', 'usb', 'wifi')]
+    [string]$Transport = 'auto',
+    [string]$Size = '1920x1080',
+    [int]$Dpi = 160,
+    [bool]$DexProfile = $true
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -235,14 +244,291 @@ function Connect-Target([string]$Target, [int]$Attempts = 3,
     return $false
 }
 
+function Resolve-UsbTarget([string]$Target) {
+    # A wireless target with the cable also plugged in mirrors over USB
+    # instead: same phone, steadier and faster link.
+    if ($Target -notmatch ':') { return $Target }
+    $hw = (adb -s $Target shell getprop ro.serialno 2>$null | Out-String).Trim()
+    if (-not $hw) { return $Target }
+    foreach ($d in (Get-DeviceList | Where-Object { $_.Usb -and $_.State -eq 'device' })) {
+        $u = (adb -s $d.Serial shell getprop ro.serialno 2>$null | Out-String).Trim()
+        if ($u -eq $hw) { return $d.Serial }
+    }
+    return $Target
+}
+
+# --- Dual transport: one phone, USB and wireless links at once -------------
+# The wireless link is never dropped while the cable is up; video goes over
+# the link -Transport picks (auto = USB first), the other stays connected.
+function Test-NetTransport([string]$Target) {
+    return ($Target -match ':' -or $Target -match '_adb-tls-')
+}
+
+function Select-Transport([string]$Mode, [string]$Usb, [string]$Wifi) {
+    # Pure decision. A forced usb|wifi never falls back silently.
+    switch ($Mode) {
+        'usb'  { if ($Usb) { return $Usb }; return $null }
+        'wifi' { if ($Wifi) { return $Wifi }; return $null }
+        default {
+            if ($Usb) { return $Usb }
+            if ($Wifi) { return $Wifi }
+            return $null
+        }
+    }
+}
+
+function Get-DeviceLinks([string]$Target) {
+    # Both links of one phone answer with the same ro.serialno; only links
+    # in state "device" count (no unplugged cable, no stale offline link).
+    $ready = @(Get-DeviceList | Where-Object { $_.State -eq 'device' })
+    $links = [pscustomobject]@{ Usb = $null; Wifi = $null }
+    if ($ready | Where-Object { $_.Serial -ceq $Target }) {
+        if (Test-NetTransport $Target) { $links.Wifi = $Target }
+        else { $links.Usb = $Target }
+    }
+    $hw = (adb -s $Target shell getprop ro.serialno 2>$null | Out-String).Trim()
+    if (-not $hw) { return $links }
+    foreach ($d in $ready) {
+        if ($d.Serial -ceq $Target) { continue }
+        $net = Test-NetTransport $d.Serial
+        if ($net -and $links.Wifi) { continue }
+        if (-not $net -and $links.Usb) { continue }
+        $s = (adb -s $d.Serial shell getprop ro.serialno 2>$null | Out-String).Trim()
+        if ($s -ne $hw) { continue }
+        if ($net) { $links.Wifi = $d.Serial } else { $links.Usb = $d.Serial }
+    }
+    return $links
+}
+
+function Resolve-VideoTarget([string]$Target) {
+    # -> @{ Pick; Usb; Wifi } or $null when a forced transport is missing.
+    $l = Get-DeviceLinks $Target
+    $pick = Select-Transport $Transport $l.Usb $l.Wifi
+    if (-not $pick) {
+        if ($Transport -ne 'auto') {
+            Write-Log 'ERR' ("Forced transport '$Transport' is not available " +
+                             "for $Target - check the cable or the wireless link.")
+            return $null
+        }
+        $pick = $Target
+    }
+    if ($l.Usb -and $pick -eq $l.Usb) {
+        if ($l.Wifi) {
+            Write-Log 'INFO' ("Video over USB ($pick) - wireless link " +
+                              "$($l.Wifi) stays connected as the fallback.")
+        } else { Write-Log 'INFO' "Video over USB ($pick)." }
+    } else { Write-Log 'INFO' "Video over the wireless link ($pick)." }
+    return [pscustomobject]@{ Pick = $pick; Usb = $l.Usb; Wifi = $l.Wifi }
+}
+
+function Get-PhoneSessions([object]$Links, [string[]]$Kinds) {
+    # Sessions of one PHYSICAL phone (any of its names), by kind:
+    # desktop (--new-display), input (--no-video) or mirror. The value
+    # after -s is compared exactly, never as a substring.
+    $names = @(@($Links.Pick, $Links.Usb, $Links.Wifi) | Where-Object { $_ })
+    $out = @()
+    foreach ($row in (Get-ScrcpySessions '')) {
+        $tok = @($row -split '\s+' | ForEach-Object { $_.Trim('"') })
+        $hit = $false
+        for ($i = 0; $i -lt $tok.Count - 1; $i++) {
+            if ($tok[$i] -ceq '-s' -and $names -ccontains $tok[$i + 1]) {
+                $hit = $true; break
+            }
+        }
+        if (-not $hit) { continue }
+        $kind = 'mirror'
+        if ($tok | Where-Object { $_ -match '^--new-display(=|$)' }) {
+            $kind = 'desktop'
+        } elseif ($tok -ccontains '--no-video') { $kind = 'input' }
+        if ($Kinds -contains $kind) { $out += $row }
+    }
+    return $out
+}
+
+function Test-ScrcpyAtLeast([int]$Major, [int]$Minor) {
+    $v = (scrcpy --version 2>$null | Select-Object -First 1)
+    if ($v -match 'scrcpy\s+(\d+)\.(\d+)') {
+        $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+        return (($maj -gt $Major) -or ($maj -eq $Major -and $min -ge $Minor))
+    }
+    return $true
+}
+
+function Get-DisplaySpec([string]$Size, [int]$Dpi) {
+    # scrcpy does not validate this itself: 320-7680 px, 72-640 dpi.
+    if ($Size -notmatch '^(\d{3,5})x(\d{3,5})$') { return $null }
+    $w = [int]$Matches[1]; $h = [int]$Matches[2]
+    if ($w -lt 320 -or $w -gt 7680 -or $h -lt 320 -or $h -gt 7680) { return $null }
+    if ($Dpi -lt 72 -or $Dpi -gt 640) { return $null }
+    return "${w}x${h}/$Dpi"
+}
+
+function Get-ScrcpyDisplayIds([string]$Target) {
+    $out = adb -s $Target shell cmd display get-displays 2>$null
+    $ids = @()
+    foreach ($line in $out) {
+        if ($line -match '^\s*Display id (\d+): DisplayInfo\{"scrcpy"') {
+            $ids += [int]$Matches[1]
+        }
+    }
+    return $ids
+}
+
+function Complete-Desktop([string]$Target, [int[]]$Before,
+                          [System.Diagnostics.Process]$Proc) {
+    # Wait for the new display; report when scrcpy gave up. Samsung starts
+    # DeX on it, but in fullscreen windowing mode - freeform (5) makes apps
+    # open as resizable windows like DeX on a monitor. Runtime state of this
+    # display only, no phone setting is changed.
+    $id = $null
+    for ($i = 0; $i -lt 24; $i++) {
+        $new = @(Get-ScrcpyDisplayIds $Target | Where-Object { $Before -notcontains $_ })
+        if ($new.Count -gt 0) { $id = ($new | Measure-Object -Maximum).Maximum; break }
+        if ($Proc -and $Proc.HasExited) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($null -eq $id) {
+        Write-Log 'ERR' ('The virtual display did not appear - run scrcpy ' +
+                         "-s $Target --new-display in a console to see why.")
+        return
+    }
+    if (-not $DexProfile) { return }
+    adb -s $Target shell cmd window set-display-windowing-mode -d $id 5 | Out-Null
+    $mode = (adb -s $Target shell cmd window get-display-windowing-mode -d $id 2>$null | Out-String)
+    if ($mode -match 'freeform') {
+        Write-Log 'OK' "DeX ready: apps open in resizable windows (display $id)."
+    } else {
+        Write-Log 'WARN' "Window mode could not be set for display $id - apps open full screen."
+    }
+    # One UI 9 starts DeX on any virtual display; older One UI leaves it black
+    for ($i = 0; $i -lt 6; $i++) {
+        $on = $false
+        foreach ($line in (adb -s $Target shell dumpsys activity activities 2>$null)) {
+            if ($line -match '^Display #(\d+)') { $on = ([int]$Matches[1] -eq $id) }
+            elseif ($on -and $line -match 'dexservice') { return }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Log 'WARN' ("No DeX on this display: this phone's One UI does not " +
+                      'start DeX on virtual displays. Start apps with --start-app.')
+}
+
+function Invoke-Desktop([string[]]$Rest) {
+    # Virtual display (scrcpy 3.0+ --new-display): a separate screen for
+    # phones without Samsung DeX. The phone screen stays as it is.
+    if (-not (Get-Command scrcpy -ErrorAction SilentlyContinue)) {
+        Write-Log 'ERR' 'scrcpy not found.'; return
+    }
+    if (-not (Test-ScrcpyAtLeast 3 0)) {
+        Write-Log 'ERR' 'The virtual display needs scrcpy 3.0 or newer.'; return
+    }
+    $want = $null; $sz = $Size; $dp = $Dpi
+    foreach ($a in $Rest) {
+        if (-not $a) { continue }
+        if ($a -match '^(\d+x\d+)(/(\d+))?$') {
+            $sz = $Matches[1]
+            if ($Matches[3]) { $dp = [int]$Matches[3] }
+        } else { $want = $a }
+    }
+    $spec = Get-DisplaySpec $sz $dp
+    if (-not $spec) {
+        Write-Log 'ERR' ("Invalid display size '$sz/$dp' - use WxH within " +
+                         "320-7680 and a DPI of 72-640, e.g. 1920x1080/160"); return
+    }
+    if (-not $want) { $want = Resolve-InputTarget $null }
+    if (-not $want) {
+        Write-Log 'ERR' 'Name a device or keep exactly one connected.'; return
+    }
+    $links = Resolve-VideoTarget $want
+    if (-not $links) { return }
+    if ((Get-PhoneSessions $links @('desktop')).Count -gt 0) {
+        Write-Log 'INFO' "A virtual display is already open for $($links.Pick)."
+        return
+    }
+    # Samsung DeX takes over a virtual display by itself (verified on One
+    # UI 9). Right click reaches the phone (context menus), Shift+right
+    # click stays BACK; apps go back to the phone when the window closes
+    # (3.1+); the on-screen keyboard opens on the desktop (3.2+).
+    $dex = @()
+    if ($DexProfile) {
+        $dex += '--mouse-bind=++++:bhsn'
+        if (Test-ScrcpyAtLeast 3 1) { $dex += '--no-vd-destroy-content' }
+        if (Test-ScrcpyAtLeast 3 2) { $dex += '--display-ime-policy=local' }
+    }
+    Write-Log 'INFO' "Virtual display $spec on $($links.Pick)"
+    if ($DexProfile) {
+        Write-Log 'INFO' ('On Samsung phones DeX takes over by itself: right ' +
+            'click = context menu, Shift+right click = Back.')
+    }
+    $title = '"AWM desktop (' + $links.Pick + ')"'
+    $before = @(Get-ScrcpyDisplayIds $links.Pick)
+    $proc = Start-Process -FilePath 'scrcpy' -PassThru -ArgumentList (
+        @('-s', $links.Pick, '--window-title', $title) +
+        (Get-LowLatencyArgs $links.Pick) + (Get-HidArgs $links.Pick) +
+        $dex + @("--new-display=$spec"))
+    Complete-Desktop $links.Pick $before $proc
+}
+
+function Show-Links {
+    $seen = @{}
+    foreach ($d in (Get-DeviceList | Where-Object { $_.State -eq 'device' })) {
+        $hw = (adb -s $d.Serial shell getprop ro.serialno 2>$null | Out-String).Trim()
+        if ($hw -and $seen.ContainsKey($hw)) { continue }
+        if ($hw) { $seen[$hw] = $true }
+        $l = Get-DeviceLinks $d.Serial
+        $pick = Select-Transport $Transport $l.Usb $l.Wifi
+        $u = if ($l.Usb) { $l.Usb } else { '-' }
+        $w = if ($l.Wifi) { $l.Wifi } else { '-' }
+        $p = if ($pick) { $pick } else { '-' }
+        Write-Log 'INFO' "$($d.Model)  |  USB: $u  |  Wi-Fi: $w  ->  video: $p ($Transport)"
+    }
+}
+
+function Get-LowLatencyArgs([string]$Target) {
+    # 120 Hz feed overruns the CPU and the mirror drifts; 60 fps plus a
+    # trimmed audio buffer and bitrate headroom keeps it real-time.
+    if (-not $LowLatency) { return @() }
+    $rate = if ($Target -match ':') { '--video-bit-rate=12M' }
+            else { '--video-bit-rate=24M' }
+    return @('--max-fps=60', '--audio-buffer=20', $rate)
+}
+
+function Test-ScrcpyHidSupport {
+    $v = (scrcpy --version 2>$null | Select-Object -First 1)
+    if (-not $v) { return $true }
+    if ($v -match 'scrcpy\s+(\d+)\.(\d+)') {
+        $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+        return (($maj -gt 2) -or ($maj -eq 2 -and $min -ge 4))
+    }
+    return $true
+}
+
+function Get-HidArgs([string]$Target) {
+    # UHID: a real USB keyboard on the phone, exactly like OTG. The mouse
+    # is left untouched on purpose: scrcpy's default keeps the pointer
+    # free on the computer (never captured) and a click inside the mirror
+    # window works like a touch.
+    if (-not $HidMode) { return @() }
+    if (-not (Test-ScrcpyHidSupport)) {
+        Write-Log 'WARN' 'scrcpy 2.4+ is required for a UHID keyboard.'
+        return @()
+    }
+    return @('--keyboard=uhid')
+}
+
 function Invoke-Scrcpy([string]$Target, [string]$Label) {
     if ($NoScrcpy) { return }
     if (-not (Get-Command scrcpy -ErrorAction SilentlyContinue)) { return }
-    $running = Get-CimInstance Win32_Process -Filter "Name='scrcpy.exe'" |
-        Where-Object { $_.CommandLine -match [regex]::Escape("-s $Target") }
-    if ($running) { Write-Log 'INFO' "scrcpy already running for $Target"; return }
+    $links = Resolve-VideoTarget $Target
+    if (-not $links) { return }
+    $Target = $links.Pick
+    if ((Get-PhoneSessions $links @('mirror', 'input')).Count -gt 0) {
+        Write-Log 'INFO' "scrcpy already running for $Target"; return
+    }
     Write-Log 'INFO' "Launching scrcpy..."
-    Start-Process -FilePath 'scrcpy' -ArgumentList "-s", $Target |
+    Start-Process -FilePath 'scrcpy' `
+        -ArgumentList (@("-s", $Target) + (Get-LowLatencyArgs $Target) + `
+            (Get-HidArgs $Target)) |
         Out-Null
 }
 
@@ -250,10 +536,10 @@ function Invoke-ScreenOff([string]$Target) {
     if (-not (Get-Command scrcpy -ErrorAction SilentlyContinue)) {
         Write-Log 'ERR' 'scrcpy not found.'; return
     }
-    $needle = [regex]::Escape("-s $Target")
-    $rows = Get-CimInstance Win32_Process -Filter "Name='scrcpy.exe'" |
-        ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }
-    $match = @($rows | Where-Object { $_ -cmatch $needle })
+    $links = Resolve-VideoTarget $Target
+    if (-not $links) { return }
+    $Target = $links.Pick
+    $match = @(Get-PhoneSessions $links @('mirror'))
     if ($match.Count -gt 0 -and
         ($match | Where-Object { $_ -cmatch '(^|\s)-S(\s|$)|--turn-screen-off' })) {
         Write-Log 'INFO' "Screen already off: $Target"; return
@@ -266,8 +552,10 @@ function Invoke-ScreenOff([string]$Target) {
     }
     if ($match.Count -gt 0) { Start-Sleep 1 }
     Write-Log 'INFO' "Turning screen off for $Target (laptop only)..."
-    Start-Process -FilePath 'scrcpy' -ArgumentList "-s", $Target,
-        "-S", "-w", "--power-off-on-close", "--disable-screensaver" |
+    Start-Process -FilePath 'scrcpy' `
+        -ArgumentList (@("-s", $Target) + (Get-LowLatencyArgs $Target) + `
+            (Get-HidArgs $Target) + `
+            @("-S", "-w", "--power-off-on-close", "--disable-screensaver")) |
         Out-Null
 }
 
@@ -295,6 +583,93 @@ function Invoke-Screen([string]$Mode, [string]$What) {
     foreach ($t in $targets) {
         if ($Mode -eq 'off') { Invoke-ScreenOff $t } else { Invoke-ScreenOn $t }
     }
+}
+
+function Get-ScrcpySessions([string]$Pattern) {
+    # "$pid $commandline" rows for scrcpy.exe, optionally regex-filtered.
+    $rows = @(Get-CimInstance Win32_Process -Filter "Name='scrcpy.exe'" |
+        ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" })
+    if ($Pattern) {
+        return @($rows | Where-Object { $_ -cmatch $Pattern })
+    }
+    return $rows
+}
+
+function Stop-ScrcpySessions([object[]]$Rows) {
+    foreach ($m in $Rows) {
+        $pidText = ($m -split '\s+', 2)[0]
+        if ($pidText -match '^\d+$') {
+            Stop-Process -Id ([int]$pidText) -Force
+        }
+    }
+}
+
+function Resolve-InputTarget([string]$What) {
+    if ($What -and $What -ne 'auto' -and $What -ne 'all') { return $What }
+    $devices = @(Get-DeviceList | Where-Object { $_.State -eq 'device' })
+    $wireless = @($devices | Where-Object { -not $_.Usb -and $_.Serial -match ':' })
+    if ($wireless.Count -eq 1) { return $wireless[0].Serial }
+    $usb = @($devices | Where-Object { $_.Usb })
+    if ($usb.Count -eq 1) { return $usb[0].Serial }
+    return $null
+}
+
+function Invoke-Input([string]$What) {
+    # Toggle input-only mode: PC mouse/keyboard as real HID devices on the
+    # phone, no mirroring. UHID over adb (wireless included), or --otg over
+    # the USB cable when -Otg is given.
+    if (-not (Get-Command scrcpy -ErrorAction SilentlyContinue)) {
+        Write-Log 'ERR' 'scrcpy not found.'; return
+    }
+    if ($Otg) {
+        $otg = Get-ScrcpySessions '--otg'
+        if ($otg.Count -gt 0) {
+            Stop-ScrcpySessions $otg
+            Write-Log 'OK' 'OTG mode closed.'
+            return
+        }
+        $argv = @('--otg')
+        if ($What) { $argv += @('-s', $What) }
+        $who = if ($What) { $What } else { 'auto' }
+        Write-Log 'INFO' "OTG mode over USB: real keyboard and mouse device ($who)"
+        Start-Process -FilePath 'scrcpy' -ArgumentList $argv | Out-Null
+        return
+    }
+    $nv = [regex]::Escape('--no-video')
+    if ($What) {
+        $What = Resolve-UsbTarget $What
+        $running = @(Get-ScrcpySessions $nv |
+            Where-Object { $_ -cmatch [regex]::Escape("-s $What") })
+        if ($running.Count -gt 0) {
+            Stop-ScrcpySessions $running
+            Write-Log 'OK' 'Control is back on the computer - input mode closed.'
+            return
+        }
+    } else {
+        $running = @(Get-ScrcpySessions $nv)
+        if ($running.Count -gt 0) {
+            Stop-ScrcpySessions $running
+            Write-Log 'OK' 'Control is back on the computer - input mode closed.'
+            return
+        }
+        $What = Resolve-InputTarget $What
+        if (-not $What) {
+            Write-Log 'ERR' ('Name a device, keep exactly one connected, ' +
+                             'or set ADBC_INPUT_TARGET.'); return
+        }
+        $What = Resolve-UsbTarget $What
+    }
+    if (-not (Test-ScrcpyHidSupport)) {
+        Write-Log 'ERR' 'Input-only mode needs scrcpy 2.4 or newer.'; return
+    }
+    Write-Log 'INFO' "Input-only mode: mouse and keyboard on the phone, no screen ($What)"
+    # the title keeps spaces, so it must reach scrcpy pre-quoted
+    $title = '"AWM input (' + $What + ')"'
+    Start-Process -FilePath 'scrcpy' -ArgumentList (@(
+        '-s', $What, '--no-video', '--no-audio', '--keyboard=uhid',
+        '--mouse=uhid', '--window-width=320', '--window-height=120',
+        '--always-on-top', '--window-title', $title)) |
+        Out-Null
 }
 
 function Invoke-ConnectUsb {
@@ -531,9 +906,11 @@ function Invoke-Doctor {
 
 function Show-Help {
     Write-Host @"
-ADB Wireless Manager v14.1.0 (Windows)
+ADB Wireless Manager v14.3.0 (Windows)
 
 Usage: .\scripts\adbconnect.ps1 [command] [-Port N] [-Retries N] [-NoScrcpy]
+       [-LowLatency:$false] [-HidMode] [-Otg] [-Transport auto|usb|wifi]
+       [-Size WxH] [-Dpi N]
 
 Commands:
   connect      (default) take USB-attached devices wireless and verify
@@ -544,6 +921,10 @@ Commands:
   watch        keep known devices connected (healing loop)
   screen-off [t|all] mirror with the physical screen off (laptop only)
   screen-on [t|all]  wake the physical screen, mirroring continues
+  input [t] [-Otg]   mouse+keyboard only on the phone, no screen (toggle)
+  desktop|dex [t] [WxH[/DPI]]  virtual display (scrcpy 3.0+); Samsung
+               phones run real DeX on it. -DexProfile:$false for plain
+  links        each phone's USB and wireless links, and the video link
   doctor       environment diagnostics
   help         this screen
 
@@ -569,6 +950,10 @@ switch ($Command) {
     'disconnect' { Invoke-Disconnect ($Args | Select-Object -First 1) }
     'screen-off' { Invoke-Screen 'off' ($Args | Select-Object -First 1) }
     'screen-on'  { Invoke-Screen 'on' ($Args | Select-Object -First 1) }
+    'input'      { Invoke-Input ($Args | Select-Object -First 1) }
+    'desktop'    { Invoke-Desktop @($Args) }
+    'dex'        { Invoke-Desktop @($Args) }
+    'links'      { Show-Links }
     'pair'       { Invoke-Pair ($Args | Select-Object -First 1)
                    ($Args | Select-Object -Skip 1 -First 1) }
     'watch'      { Invoke-WatchLoop }

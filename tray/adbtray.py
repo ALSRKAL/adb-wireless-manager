@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QMenu, QMessageBox, QProgressBar, QPushButton,
                              QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-__version__ = "14.1.0"
+__version__ = "14.3.0"
 REPO = "ALSRKAL/adb-wireless-manager"
 REPO_URL = f"https://github.com/{REPO}"
 
@@ -108,6 +108,16 @@ DEFAULT_SETTINGS = {
     "connect_timeout_sec": 10,
     "auto_scrcpy": True,
     "scrcpy_args": "",
+    "low_latency": True,
+    "hid_mode": False,
+    "transport": "auto",          # video link: auto (USB first) | usb | wifi
+    "failover": True,             # CLI: USB video moves to Wi-Fi on unplug
+    "desktop_size": "1920x1080",  # virtual display (scrcpy 3.0+)
+    "desktop_dpi": 160,
+    "dex_profile": True,          # DeX-style right click / app hand-back
+    "capture_device": "auto",     # HDMI capture card for full DeX (Linux)
+    "capture_size": "1920x1080",
+    "capture_fps": 60,
     "check_updates": True,
     "show_dropzone": False,
     "dropzone_geometry": None,
@@ -847,20 +857,137 @@ def scrcpy_running(target):
     return f"-s {target}" in out
 
 
+# --- Low-latency mirror profile --------------------------------------------
+# scrcpy decodes video in software, so a 120 Hz phone feed can starve a
+# laptop CPU: the renderer falls behind, frames pile up in the buffers and
+# the picture drifts visibly behind the phone - the classic "the game moves
+# on the phone, the mirror arrives later". The flags below keep the pipeline
+# ahead instead: capture at 60 fps (half the frames to encode/decode), a bitrate
+# with headroom so the phone encoder never skips frames on fast motion, and a
+# short audio buffer because video playback is clocked to audio. Every value
+# steps aside for a flag the user set themselves.
+MIRROR_FPS_CAP = "60"
+MIRROR_AUDIO_BUFFER_MS = "20"
+MIRROR_BITRATE_USB = "24M"
+MIRROR_BITRATE_WIFI = "12M"
+_LOW_LATENCY_ALIASES = {"-b": "--video-bit-rate"}
+_scrcpy_ver = {}
+
+
+def scrcpy_version():
+    """(major, minor) of the installed scrcpy, or None when it cannot tell."""
+    if "value" not in _scrcpy_ver:
+        m = re.search(r"scrcpy\s+(\d+)\.(\d+)", sh(["scrcpy", "--version"], 5))
+        _scrcpy_ver["value"] = (int(m.group(1)), int(m.group(2))) if m else ()
+    return _scrcpy_ver["value"] or None
+
+
+def _has_option(args, option):
+    for a in args:
+        name = a.split("=", 1)[0]
+        if name == option or _LOW_LATENCY_ALIASES.get(name) == option:
+            return True
+    return False
+
+
+def low_latency_flags(target, user_args):
+    """Flags to append for the smallest practical mirror delay.
+
+    Returns only the flags the user did not already set. Disabled by the
+    low_latency setting. On a scrcpy older than 2.0 only the bitrate is
+    adjusted, because --max-fps/--audio-buffer would stop it from starting.
+    """
+    user = [a for a in (user_args or "").split() if a]
+    if not S.get("low_latency"):
+        return []
+    ver = scrcpy_version()
+    modern = ver is None or ver >= (2, 0)
+    added = []
+    if modern and not _has_option(user, "--max-fps"):
+        added.append(f"--max-fps={MIRROR_FPS_CAP}")
+    if modern and not _has_option(user, "--audio-buffer"):
+        added.append(f"--audio-buffer={MIRROR_AUDIO_BUFFER_MS}")
+    if not _has_option(user, "--video-bit-rate"):
+        rate = MIRROR_BITRATE_WIFI if is_network_target(target) \
+            else MIRROR_BITRATE_USB
+        added.append(f"--video-bit-rate={rate}")
+    return added
+
+
+def hid_flags(target, user_args):
+    """Flags to append so the PC keyboard acts as a physical device.
+
+    UHID simulates a real USB keyboard on the phone through the kernel's
+    uhid module - the same thing an OTG cable would deliver. Needs scrcpy
+    2.4+, works over USB and Wi-Fi alike. The mouse is left untouched on
+    purpose: scrcpy's default (sdk) keeps the pointer free on the
+    computer, never captured, and a click inside the mirror window works
+    like a touch - exactly like plain scrcpy. For a real mouse on the
+    phone use input-only mode (launch_input). User flags win.
+    """
+    user = [a for a in (user_args or "").split() if a]
+    if not S.get("hid_mode"):
+        return []
+    if "--otg" in user:
+        return []               # OTG mode accepts aoa input only
+    ver = scrcpy_version()
+    if ver is not None and ver < (2, 4):
+        return []
+    added = []
+    if not _has_option(user, "--keyboard") and "-K" not in user:
+        added.append("--keyboard=uhid")
+    return added
+
+
+def _spawn_scrcpy(cmd, fallback=None):
+    """Start scrcpy. If it dies at once and a fallback exists, use it.
+
+    An scrcpy too old for a flag we added exits during option parsing; the
+    fallback command (the user's own arguments) then still opens the mirror.
+    False means every attempt died immediately, so the caller never reports
+    a mirror that is not actually there.
+    """
+    flags = 0x00000008 if IS_WINDOWS else 0
+
+    def start(argv):
+        return subprocess.Popen(
+            argv,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=flags, start_new_session=not IS_WINDOWS,
+        )
+
+    def dead_or_unclear(proc):
+        rc = proc.poll()
+        if rc is None:
+            time.sleep(0.4)
+            rc = proc.poll()
+        return isinstance(rc, int) and rc != 0
+
+    try:
+        proc = start(cmd)
+    except Exception:
+        return False
+    if fallback is None:
+        return True
+    if not dead_or_unclear(proc):
+        return True
+    try:
+        proc = start(fallback)
+    except Exception:
+        return False
+    return not dead_or_unclear(proc)
+
+
 def launch_scrcpy(target, extra_args=""):
     if scrcpy_running(target):
         notify(tr("Scrcpy يعمل بالفعل", "Scrcpy already running"), target)
         return False
-    flags = 0x00000008 if IS_WINDOWS else 0
-    cmd = ["scrcpy", "-s", target]
-    if extra_args:
-        cmd += extra_args.split()
-    subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=flags, start_new_session=not IS_WINDOWS,
-    )
-    return True
+    user = [a for a in (extra_args or "").split() if a]
+    added = low_latency_flags(target, extra_args) \
+        + hid_flags(target, extra_args)
+    cmd = ["scrcpy", "-s", target] + user + added
+    fallback = ["scrcpy", "-s", target] + user if added else None
+    return _spawn_scrcpy(cmd, fallback)
 
 
 # --- Screen off/on (same scrcpy method, per-device) ---
@@ -943,7 +1070,9 @@ def launch_scrcpy_screen_off(target, extra_args=""):
     A scrcpy that already runs with the screen off is left alone.
     """
     base = str(extra_args if extra_args else (S.get("scrcpy_args") or ""))
-    parts = base.split() if base else []
+    user = [a for a in base.split() if a]
+    added = low_latency_flags(target, base) + hid_flags(target, base)
+    parts = user + added
     for a in SCREEN_OFF_ARGS:
         if a not in parts:
             parts.append(a)
@@ -961,17 +1090,453 @@ def launch_scrcpy_screen_off(target, extra_args=""):
             notify(tr("تعذر إعادة تشغيل scrcpy", "Could not restart scrcpy"),
                    target)
             return False
-    flags = 0x00000008 if IS_WINDOWS else 0
     cmd = ["scrcpy", "-s", target] + parts
+    fallback = None
+    if added:
+        fallback = ["scrcpy", "-s", target] + user
+        for a in SCREEN_OFF_ARGS:
+            if a not in fallback:
+                fallback.append(a)
+    return _spawn_scrcpy(cmd, fallback)
+
+
+# --- Dual transport ----------------------------------------------------------
+# One phone can hold a USB and a wireless adb link at the same time. Neither
+# is dropped: video goes over the link the "transport" setting picks (auto =
+# USB first, it measured <5 ms against 45 ms average / 122 ms peak on Wi-Fi)
+# and the other stays connected. A forced usb|wifi never falls back silently.
+TRANSPORT_MODES = ("auto", "usb", "wifi")
+
+
+def pick_transport(mode, usb, net):
+    """The link video should use, or None when the forced one is missing."""
+    usb, net = usb or "", net or ""
+    if mode == "usb":
+        return usb or None
+    if mode == "wifi":
+        return net or None
+    return usb or net or None
+
+
+def _scrcpy_rows():
+    """'pid command line' for every running scrcpy process."""
     try:
-        subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=flags, start_new_session=not IS_WINDOWS,
-        )
-        return True
+        if IS_WINDOWS:
+            out = sh(["powershell", "-NoProfile", "-Command",
+                      "Get-CimInstance Win32_Process "
+                      "-Filter \"Name='scrcpy.exe'\" | ForEach-Object { "
+                      "\"$($_.ProcessId) $($_.CommandLine)\" }"], 8)
+        else:
+            out = sh(["pgrep", "-af", "scrcpy"], 5)
     except Exception:
-        return False
+        return []
+    return [ln for ln in (out or "").splitlines() if ln.strip()]
+
+
+def session_kind(line):
+    """desktop (--new-display), input (--no-video) or mirror."""
+    parts = [p.strip('"') for p in line.split()]
+    if any(p == "--new-display" or p.startswith("--new-display=")
+           for p in parts):
+        return "desktop"
+    if "--no-video" in parts:
+        return "input"
+    return "mirror"
+
+
+def phone_sessions(targets, kinds, rows=None):
+    """Sessions of one PHYSICAL phone (any of its names) of the given kinds.
+
+    The value after -s is compared exactly, so 10.0.0.1:5555 never matches
+    a session for 10.0.0.1:55551.
+    """
+    names = {t for t in targets if t}
+    found = []
+    for line in (_scrcpy_rows() if rows is None else rows):
+        parts = [p.strip('"') for p in line.split()]
+        hit = any(parts[i] == "-s" and parts[i + 1] in names
+                  for i in range(len(parts) - 1))
+        if hit and session_kind(line) in kinds:
+            found.append(line)
+    return found
+
+
+# --- Virtual display ("desktop") --------------------------------------------
+# scrcpy 3.0 added --new-display: a separate screen created on the phone, a
+# DeX-like desktop for phones without Samsung DeX. Apps opened there run
+# beside the phone's own screen, which stays as it is.
+DESKTOP_MIN_SCRCPY = (3, 0)
+# verified against scrcpy 3.3.3: refused next to --new-display, or no video
+DESKTOP_CONFLICTS = ("--display-id", "--no-video", "--otg")
+
+
+def display_spec(size, dpi):
+    """'WxH/DPI' for --new-display, or None when out of range.
+
+    scrcpy does not validate this string itself (it fails later, on the
+    phone), so it is checked here: 320-7680 px per side, 72-640 dpi.
+    """
+    m = re.fullmatch(r"(\d{3,5})x(\d{3,5})", str(size or "").strip())
+    try:
+        dpi = int(str(dpi).strip())
+    except (TypeError, ValueError):
+        return None
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    if not (320 <= w <= 7680 and 320 <= h <= 7680 and 72 <= dpi <= 640):
+        return None
+    return f"{w}x{h}/{dpi}"
+
+
+def desktop_conflict(user_args):
+    """First user flag that cannot go with a virtual display, else ""."""
+    for a in (user_args or "").split():
+        if a.split("=", 1)[0] in DESKTOP_CONFLICTS \
+                or a == "--video-source=camera":
+            return a
+    return ""
+
+
+def dex_flags(user_args):
+    """DeX-style flags for a virtual display, minus the user's own.
+
+    Verified live on an SM-S928U1 (One UI 9): Samsung DeX ships inside One
+    UI Home and takes over any virtual display by itself, freeform windows
+    included. These make the computer side behave like DeX: right click
+    reaches the phone (context menus) while Shift+right click stays BACK
+    (scrcpy 2.5+), closing the window hands the apps back to the phone
+    (3.1+), and the on-screen keyboard opens on the desktop (3.2+).
+    """
+    if not S.get("dex_profile"):
+        return []
+    user = [a for a in (user_args or "").split() if a]
+    ver = scrcpy_version()
+    added = []
+    if not _has_option(user, "--mouse-bind"):
+        added.append("--mouse-bind=++++:bhsn")
+    if (ver is None or ver >= (3, 1)) \
+            and not _has_option(user, "--no-vd-destroy-content"):
+        added.append("--no-vd-destroy-content")
+    if (ver is None or ver >= (3, 2)) \
+            and not _has_option(user, "--display-ime-policy"):
+        added.append("--display-ime-policy=local")
+    return added
+
+
+def desktop_argv(target, user_args, spec):
+    """scrcpy argv for a virtual display; the user's own flags come last."""
+    user = [a for a in (user_args or "").split() if a]
+    argv = ["scrcpy", "-s", target,
+            "--window-title", f"AWM desktop ({target})"]
+    argv += low_latency_flags(target, user_args) + hid_flags(target, user_args)
+    argv += dex_flags(user_args)
+    if not _has_option(user, "--new-display"):
+        argv.append(f"--new-display={spec}")
+    return argv + user
+
+
+SCRCPY_LOG = os.path.join(os.path.dirname(LOG_FILE) or tempfile.gettempdir(),
+                          "awm-scrcpy.log")
+
+
+def scrcpy_display_ids(target):
+    """Ids of the displays scrcpy created on the phone.
+
+    Android 13 indents these lines and Android 17 does not: accept both.
+    """
+    out = sh(["adb", "-s", target, "shell", "cmd", "display",
+              "get-displays"], 6)
+    return [int(m) for m in re.findall(
+        r'^\s*Display id (\d+): DisplayInfo\{"scrcpy"', out or "", re.M)]
+
+
+def new_display_id(before, after):
+    """Newest display id present only after the launch, else None."""
+    old = set(before or ())
+    fresh = [i for i in (after or ()) if i not in old]
+    return max(fresh) if fresh else None
+
+
+def first_scrcpy_error(text):
+    """First 'ERROR:' line scrcpy printed - it names the cause."""
+    for line in (text or "").splitlines():
+        if line.startswith("ERROR: "):
+            return line[7:].strip()
+    return ""
+
+
+def set_display_freeform(target, display_id):
+    """Apps on this display open as resizable windows, like DeX on a monitor.
+
+    Samsung starts DeX on a scrcpy virtual display, but the display is
+    created in fullscreen windowing mode, so every app opened from the DeX
+    taskbar filled it. Runtime state of this display only: no phone
+    setting is changed.
+    """
+    base = ["adb", "-s", target, "shell", "cmd", "window"]
+    sh(base + ["set-display-windowing-mode", "-d", str(display_id), "5"], 6)
+    out = sh(base + ["get-display-windowing-mode", "-d", str(display_id)], 6)
+    return "freeform" in (out or "")
+
+
+def dex_on_display(activities, display_id):
+    """True when Samsung's DeX launcher runs on display_id.
+
+    activities is `dumpsys activity activities`. One UI 9 starts DeX on any
+    virtual display; older One UI (5.1 tested) leaves the display black.
+    """
+    on = False
+    for line in (activities or "").splitlines():
+        m = re.match(r"Display #(\d+)", line)
+        if m:
+            on = int(m.group(1)) == display_id
+        elif on and "dexservice" in line:
+            return True
+    return False
+
+
+def wait_for_dex(target, display_id, tries=6):
+    for _ in range(tries):
+        out = sh(["adb", "-s", target, "shell", "dumpsys", "activity",
+                  "activities"], 8)
+        if dex_on_display(out, display_id):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _start_scrcpy_logged(argv, log_path):
+    """Popen for scrcpy with its output appended to log_path, else None."""
+    flags = 0x00000008 if IS_WINDOWS else 0
+    try:
+        out = open(log_path, "ab")
+    except OSError:
+        out = subprocess.DEVNULL
+    try:
+        return subprocess.Popen(
+            argv, stdout=out, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, creationflags=flags,
+            start_new_session=not IS_WINDOWS)
+    except Exception:
+        return None
+    finally:
+        if out is not subprocess.DEVNULL:
+            out.close()
+
+
+def _read_log_since(path, offset):
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def launch_desktop(target, peers=(), user_args=None):
+    """Open a virtual display on target. Returns (ok, message)."""
+    user_args = str(S.get("scrcpy_args") or "") if user_args is None \
+        else user_args
+    ver = scrcpy_version()
+    if ver is not None and ver < DESKTOP_MIN_SCRCPY:
+        return False, tr("الشاشة الافتراضية تحتاج scrcpy 3.0 أو أحدث",
+                         "The virtual display needs scrcpy 3.0 or newer")
+    spec = display_spec(S.get("desktop_size"), S.get("desktop_dpi"))
+    if not spec:
+        return False, tr("مقاس الشاشة الافتراضية غير صالح في الإعدادات",
+                         "Invalid virtual display size in settings")
+    bad = desktop_conflict(user_args)
+    if bad:
+        return False, tr(f"الخيار {bad} لا يتوافق مع الشاشة الافتراضية",
+                         f"{bad} cannot be combined with a virtual display")
+    if phone_sessions((target,) + tuple(peers), ("desktop",)):
+        return True, tr("الشاشة الافتراضية تعمل بالفعل",
+                        "A virtual display is already open")
+    before = scrcpy_display_ids(target)
+    try:
+        mark = os.path.getsize(SCRCPY_LOG)
+    except OSError:
+        mark = 0
+    proc = _start_scrcpy_logged(desktop_argv(target, user_args, spec),
+                                SCRCPY_LOG)
+    if proc is None:
+        return False, tr("تعذر تشغيل scrcpy", "Could not start scrcpy")
+    # scrcpy is detached, so its errors reach nobody unless we look: wait
+    # for the display to appear and report scrcpy's own error otherwise
+    display = None
+    for _ in range(24):                      # up to ~12 s
+        display = new_display_id(before, scrcpy_display_ids(target))
+        if display is not None or proc.poll() is not None:
+            break
+        time.sleep(0.5)
+    if display is None:
+        err = first_scrcpy_error(_read_log_since(SCRCPY_LOG, mark))
+        if not err:
+            return False, tr(f"لم تظهر الشاشة الافتراضية في الوقت المحدد - "
+                             f"راجع {SCRCPY_LOG}",
+                             f"The virtual display did not show up in time - "
+                             f"see {SCRCPY_LOG}")
+        return False, tr(f"لم تظهر الشاشة الافتراضية: {err}",
+                         f"The virtual display did not appear: {err}")
+    if not S.get("dex_profile"):
+        return True, tr(f"شاشة افتراضية {spec}", f"Virtual display {spec}")
+    freeform = set_display_freeform(target, display)
+    if not wait_for_dex(target, display):
+        return True, tr("لا يعمل DeX على هذه الشاشة: إصدار One UI في هذا "
+                        "الهاتف لا يشغّله على الشاشات الافتراضية",
+                        "No DeX on this display: this phone's One UI does "
+                        "not start it on virtual displays")
+    if freeform:
+        return True, tr("DeX جاهز: التطبيقات تفتح في نوافذ",
+                        "DeX ready: apps open in windows")
+    return True, tr("DeX يعمل، لكن تعذر ضبط وضع النوافذ",
+                    "DeX is up, but window mode could not be set")
+
+
+# --- DeX over HDMI capture (Linux) -----------------------------------------
+# A virtual display never gets One UI's desktop window manager (title bars,
+# running apps in the taskbar, desks) - a physical monitor does. A USB-C to
+# HDMI adapter into a USB HDMI capture card shows that real DeX in a window
+# here; a control-only scrcpy session drives it with this computer's mouse
+# and keyboard (UHID) and brings the sound back from the phone.
+HDMI_TITLE = "AWM DeX HDMI"
+_CAPTURE_HINT = re.compile(r"capture|hdmi|usb video|ms21\d\d|cam link|elgato|"
+                           r"avermedia|ugreen|grabber|hd60")
+_WEBCAM_HINT = re.compile(r"camera|webcam|facetime|integrated|infrared")
+
+
+def capture_devices(root="/sys/class/video4linux"):
+    """[(dev, name, index)] for every V4L2 node."""
+    out = []
+    try:
+        nodes = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for node in nodes:
+        try:
+            with open(os.path.join(root, node, "name"), encoding="utf-8") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        try:
+            with open(os.path.join(root, node, "index"),
+                      encoding="utf-8") as f:
+                index = f.read().strip() or "0"
+        except OSError:
+            index = "0"
+        out.append((f"/dev/{node}", name, index))
+    return out
+
+
+def pick_capture_device(devices, wanted="auto"):
+    """The capture card's node, or None. A webcam is never picked by itself:
+    only primary nodes whose name looks like an HDMI capture card count. A
+    device the user named is taken as is."""
+    if wanted and wanted != "auto":
+        return wanted if any(d[0] == wanted for d in devices) else None
+    for dev, name, index in devices:
+        n = name.lower()
+        if index != "0" or _WEBCAM_HINT.search(n):
+            continue
+        if _CAPTURE_HINT.search(n):
+            return dev
+    return None
+
+
+def hdmi_viewer_argv(dev, size, fps, attempt):
+    """ffplay argv, lowest latency first: 0 MJPEG at size/fps, 1 size/fps in
+    the card's default format, 2 the card's defaults."""
+    argv = ["ffplay", "-hide_banner", "-loglevel", "error", "-fflags",
+            "nobuffer", "-flags", "low_delay", "-framedrop", "-sync", "ext",
+            "-probesize", "32", "-analyzeduration", "0", "-window_title",
+            HDMI_TITLE, "-f", "v4l2"]
+    if attempt == 0:
+        argv += ["-input_format", "mjpeg", "-video_size", str(size),
+                 "-framerate", str(fps)]
+    elif attempt == 1:
+        argv += ["-video_size", str(size), "-framerate", str(fps)]
+    return argv + ["-i", dev]
+
+
+def hdmi_input_argv(target):
+    """Mouse + keyboard as UHID devices and the phone's sound, no video."""
+    return ["scrcpy", "-s", target, "--no-video", "--keyboard=uhid",
+            "--mouse=uhid", "--audio-buffer=20", "--window-width=320",
+            "--window-height=120", "--always-on-top", "--window-title",
+            f"{HDMI_TITLE} input ({target})"]
+
+
+def hdmi_pids(rows=None):
+    """Pids of the HDMI viewer and its input session."""
+    if rows is None:
+        rows = sh(["pgrep", "-af", HDMI_TITLE], 5).splitlines()
+    pids = []
+    for line in rows:
+        parts = line.split()
+        if len(parts) > 1 and os.path.basename(parts[1]) in ("ffplay",
+                                                             "scrcpy") \
+                and HDMI_TITLE in line and parts[0].isdigit():
+            pids.append(int(parts[0]))
+    return pids
+
+
+def toggle_dex_hdmi(target):
+    """Start or stop DeX over HDMI capture. Returns (ok, message)."""
+    if not sys.platform.startswith("linux"):
+        return False, tr("DeX عبر HDMI متاح على لينكس فقط حاليًا",
+                         "DeX over HDMI is Linux-only for now")
+    running = hdmi_pids()
+    if running:
+        for pid in running:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+        return True, tr("أُغلق DeX عبر HDMI", "DeX over HDMI closed")
+    if not shutil.which("ffplay"):
+        return False, tr("ffplay غير مثبت (حزمة ffmpeg)",
+                         "ffplay is missing (ffmpeg package)")
+    devices = capture_devices()
+    dev = pick_capture_device(devices, S.get("capture_device") or "auto")
+    if not dev:
+        seen = ", ".join(f"{d} ({n})" for d, n, i in devices if i == "0") \
+            or tr("لا شيء", "none")
+        return False, tr(f"لم يُعثر على بطاقة التقاط HDMI. الموجود: {seen}",
+                         f"No HDMI capture card found. Seen: {seen}")
+    try:
+        mark = os.path.getsize(SCRCPY_LOG)
+    except OSError:
+        mark = 0
+    started = False
+    for attempt in range(3):
+        proc = _start_scrcpy_logged(
+            hdmi_viewer_argv(dev, S.get("capture_size"),
+                             S.get("capture_fps"), attempt), SCRCPY_LOG)
+        if proc is None:
+            break
+        time.sleep(1.5)                 # a refused format exits at once
+        if proc.poll() is None:
+            started = True
+            break
+    if not started:
+        lines = [ln for ln in _read_log_since(SCRCPY_LOG, mark).splitlines()
+                 if ln.strip()]
+        err = lines[-1] if lines else SCRCPY_LOG
+        return False, tr(f"لم تبدأ صورة بطاقة الالتقاط: {err}",
+                         f"The capture card picture did not start: {err}")
+    ver = scrcpy_version()
+    if not target or (ver is not None and ver < (2, 4)) \
+            or _start_scrcpy_logged(hdmi_input_argv(target),
+                                    SCRCPY_LOG) is None:
+        return True, tr("الصورة فقط: لا ماوس ولا كيبورد ولا صوت من اللابتوب",
+                        "Picture only: no laptop mouse, keyboard or sound")
+    threading.Thread(target=_focus_input_window,
+                     args=(f"^{HDMI_TITLE} input",), daemon=True).start()
+    return True, tr("DeX عبر HDMI يعمل: انقر نافذة الإدخال الصغيرة للتحكم، "
+                    "وAlt يحرر الماوس",
+                    "DeX over HDMI is on: click the small input pad to "
+                    "control it; Alt releases the mouse")
 
 
 def device_screen_on(target):
@@ -995,6 +1560,167 @@ def device_screen_on(target):
     except Exception:
         pass
     return True
+
+
+def open_physical_keyboard_settings(target):
+    """Open the phone's physical-keyboard settings on the device.
+
+    UHID keyboards type exactly like a physical one, so the device layout
+    must match this computer's once; this screen is where that is fixed.
+    Returns True only when the device answers the intent.
+    """
+    try:
+        r = subprocess.run(
+            ["adb", "-s", target, "shell", "am", "start", "-a",
+             "android.settings.HARD_KEYBOARD_SETTINGS"],
+            capture_output=True, timeout=8)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+# --- Input-only mode --------------------------------------------------------
+# No mirroring: scrcpy runs as a bare input bridge, the PC mouse/keyboard
+# become real UHID devices on the phone (exactly like an OTG cable) and the
+# only UI is a small always-on-top pad window. That pad matters: scrcpy only
+# captures the relative mouse (and receives keys) while its window has
+# focus, so the pad is focused automatically on launch, and a plain click
+# on it re-captures the mouse at any time. Alt/Super releases it back.
+INPUT_ONLY_ARGS = [
+    "--no-video", "--no-audio", "--keyboard=uhid", "--mouse=uhid",
+    "--window-width=320", "--window-height=120", "--always-on-top",
+]
+
+
+def input_argv(target):
+    """Command line for one input-only session (pure, easy to test)."""
+    return (["scrcpy", "-s", target] + INPUT_ONLY_ARGS
+            + ["--window-title", f"AWM input ({target})"])
+
+
+def _focus_input_window(title="^AWM input"):
+    """Give the input pad X11 focus so capture starts right away.
+
+    UHID mouse capture only engages while the scrcpy window is focused;
+    spawned in the background the pad starts unfocused, so nudge the
+    window manager. The mutter WM frame matches the title search too and
+    cannot hold input focus, so only windows owned by a scrcpy process
+    are tried. Best-effort, X11 only - never raises.
+    """
+    if IS_WINDOWS or not os.environ.get("DISPLAY"):
+        return
+    if not shutil.which("xdotool"):
+        return
+
+    def xdo(*args, timeout=2):
+        try:
+            return subprocess.run(["xdotool", *args],
+                                  capture_output=True, text=True,
+                                  timeout=timeout)
+        except Exception:
+            return None
+
+    for _ in range(10):
+        try:
+            pids = set(subprocess.run(
+                ["pgrep", "-x", "scrcpy"], capture_output=True, text=True,
+                timeout=3).stdout.split())
+        except Exception:
+            pids = set()
+        found = xdo("search", "--name", title)
+        for wid in (found.stdout.split() if found and found.stdout else []):
+            if not wid.isdigit():
+                continue
+            owner = xdo("getwindowpid", wid)
+            if not owner or owner.stdout.strip() not in pids:
+                continue
+            xdo("windowactivate", "--sync", wid, timeout=4)
+            focus = xdo("getwindowfocus")
+            if focus and focus.stdout.strip() == wid:
+                return
+            xdo("windowfocus", "--sync", wid, timeout=4)
+            focus = xdo("getwindowfocus")
+            if focus and focus.stdout.strip() == wid:
+                return
+        time.sleep(0.3)
+
+
+def _input_sessions(target=None):
+    """(pid, cmdline) of running control-only scrcpy sessions."""
+    if IS_WINDOWS:
+        out = sh(["powershell", "-NoProfile", "-Command",
+                  "Get-CimInstance Win32_Process -Filter "
+                  "\"Name='scrcpy.exe'\" | ForEach-Object { "
+                  "\"$($_.ProcessId) $($_.CommandLine)\" }"], 8)
+    else:
+        out = sh(["pgrep", "-af", "scrcpy"], 5)
+    rows = []
+    for line in (out or "").splitlines():
+        if "--no-video" not in line:
+            continue
+        if target and f"-s {target}" not in line:
+            continue
+        pid = line.strip().split(None, 1)[0]
+        if pid.isdigit():
+            rows.append((int(pid), line))
+    return rows
+
+
+def input_running(target=None):
+    return bool(_input_sessions(target))
+
+
+def stop_input(target=None):
+    """Kill input-only session(s); True when at least one was alive."""
+    killed = False
+    for pid, _ in _input_sessions(target):
+        try:
+            if IS_WINDOWS:
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                               capture_output=True, timeout=8)
+            else:
+                os.kill(pid, 15)
+            killed = True
+        except Exception:
+            continue
+    return killed
+
+
+def launch_input(target):
+    """Start an input-only session. False when scrcpy cannot do it."""
+    ver = scrcpy_version()
+    if ver is not None and ver < (2, 4):
+        notify(tr("وضع الإدخال يحتاج scrcpy 2.4 أو أحدث",
+                  "Input mode needs scrcpy 2.4 or newer"), target)
+        return False
+    ok = _spawn_scrcpy(input_argv(target))
+    if ok:
+        threading.Thread(target=_focus_input_window, daemon=True).start()
+    return ok
+
+
+def toggle_input(target):
+    """The tray menu action: input to the phone now, computer on next run."""
+    if input_running(target):
+        stop_input(target)
+        notify(tr("رجع التحكم للكمبيوتر", "Control back on the computer"),
+               tr("أُغلق وضع الإدخال فقط", "Input-only mode closed"))
+        return False
+    if launch_input(target):
+        notify(tr("التحكم رايح للهاتف الآن",
+                  "Input goes to the phone now"),
+               tr("الماوس والكيبورد كأجهزة حقيقية - بلا شاشة. "
+                  "Alt/Super يحرر الماوس، والنقر على نافذة AWM input "
+                  "الصغيرة يعيد التقاطه، ومن قائمة الجهاز يوقف الوضع. "
+                  "Alt الأيسر وزر ويندوز وأزرار الوسائط محجوزة على "
+                  "الكمبيوتر — استخدم Alt الأيمن.",
+                  "Mouse and keyboard act as real devices - no mirror. "
+                  "Alt/Super frees the mouse; click the small AWM input "
+                  "window to re-capture it; the device menu stops it. "
+                  "Left Alt/Super and media keys stay on the computer - "
+                  "use right Alt."))
+        return True
+    return False
 
 
 def drop_from_cache(target):
@@ -1437,9 +2163,37 @@ class SettingsDialog(QDialog):
         self.auto_scrcpy.setChecked(bool(S.get("auto_scrcpy")))
         form.addRow("", self.auto_scrcpy)
 
+        self.low_latency = QCheckBox(
+            tr("وضع اللعب: أقل تأخير ممكن للشاشة (60 إطارًا)",
+               "Gaming: lowest mirror latency (60 fps)"))
+        self.low_latency.setChecked(bool(S.get("low_latency")))
+        form.addRow("", self.low_latency)
+
+        self.hid_mode = QCheckBox(
+            tr("الكيبورد كجهاز حقيقي في الهاتف (UHID)",
+               "Keyboard as a real device on the phone (UHID)"))
+        self.hid_mode.setChecked(bool(S.get("hid_mode")))
+        self.hid_mode.setToolTip(tr(
+            "يحاكي كيبورد USB حقيقيًا، تمامًا كتوصيله بكيبل OTG،\n"
+            "ويرسل المفاتيح حين تكون نافذة العرض هي النشطة.\n"
+            "الماوس يبقى على سلوك scrcpy الافتراضي: مؤشر حر على الكمبيوتر\n"
+            "لا يُلتقط أبدًا، والنقر والسحب داخل نافذة العرض\n"
+            "يعملان كلمس على الهاتف.\n"
+            "لماوس حقيقي في الهاتف استخدم «إدخال فقط».\n"
+            "يتطلب scrcpy 2.4 أو أحدث، ويسري على العرض الجديد.",
+            "Simulates a real USB keyboard, exactly like plugging it in "
+            "with an OTG cable; keys go to the phone while the mirror "
+            "window is focused.\nThe mouse keeps scrcpy's default: free "
+            "pointer on the computer, never captured, and clicks/drags "
+            "inside the mirror window work like touches on the phone.\n"
+            "For a real mouse on the phone use Input only.\n"
+            "Needs scrcpy 2.4+. Applies to the next mirror launch."))
+        form.addRow("", self.hid_mode)
+
         self.scrcpy_args = QLineEdit(str(S.get("scrcpy_args") or ""))
         self.scrcpy_args.setPlaceholderText(
-            "--video-bit-rate 8M --max-fps 60 --turn-screen-off")
+            tr("--video-bit-rate 16M --max-size 1280 (يتقدم على الوضع التلقائي)",
+               "--video-bit-rate 16M --max-size 1280 (wins over the profile)"))
         form.addRow(tr("خيارات scrcpy", "scrcpy args"), self.scrcpy_args)
 
         self.updates = QCheckBox(tr("فحص وجود تحديثات للمشروع",
@@ -1471,6 +2225,8 @@ class SettingsDialog(QDialog):
         S.set("start_port", self.port.value())
         S.set("max_retries", self.retries.value())
         S.set("auto_scrcpy", self.auto_scrcpy.isChecked())
+        S.set("low_latency", self.low_latency.isChecked())
+        S.set("hid_mode", self.hid_mode.isChecked())
         S.set("scrcpy_args", self.scrcpy_args.text().strip())
         S.set("check_updates", self.updates.isChecked())
         S.set("show_dropzone", self.dropzone.isChecked())
@@ -1860,6 +2616,94 @@ class DropZone(QWidget):
             self.tray.install_flow(apks)
 
 
+# --- Menu layout -------------------------------------------------------------
+# The menus are described as data - ordered sections of (key, label) items -
+# and built from it, so the order is deliberate, the same everywhere and
+# testable. Most used first; things that change or end a session last.
+def main_menu_sections():
+    """Static part of the tray menu, below the device rows."""
+    return [
+        ("connect", [
+            ("reconnect_all", tr("إعادة اتصال الكل", "Reconnect all")),
+            ("add_device", tr("إضافة جهاز", "Add a device"), [
+                ("usb_connect", tr("عبر كابل USB", "Over a USB cable")),
+                ("pair_code", tr("اقتران لاسلكي برمز",
+                                 "Wireless pairing with a code")),
+                ("pair_qr", tr("اقتران برمز QR (مسح تلقائي)",
+                               "QR pairing (auto-scan)")),
+            ]),
+            ("disconnect_all", tr("فصل الكل", "Disconnect all")),
+        ]),
+        ("apps", [
+            ("install_apk", tr("تثبيت ملفات APK...", "Install APK files...")),
+            ("drop_zone", tr("منطقة إفلات APK", "APK drop zone")),
+        ]),
+        ("tools", [
+            ("settings", tr("الإعدادات...", "Settings...")),
+            ("doctor", tr("فحص النظام", "Doctor")),
+            ("open_log", tr("عرض السجل", "Open log")),
+        ]),
+        ("app", [
+            ("quit", tr("إنهاء", "Quit")),
+        ]),
+    ]
+
+
+def device_menu_sections(row, linux=None):
+    """Sections of one online device's submenu, most used first."""
+    if linux is None:
+        linux = sys.platform.startswith("linux")
+    hdmi = [("dex_hdmi", tr("DeX كامل عبر بطاقة HDMI",
+                            "Full DeX via HDMI capture"))] if linux else []
+    link = []
+    if not row.get("net_target") and row.get("usb_target"):
+        link.append(("to_wireless", tr("تحويل إلى اتصال لاسلكي",
+                                       "Switch to wireless")))
+    if row.get("net_target"):
+        link.append(("disconnect", tr("فصل مؤقت", "Disconnect")))
+    return [
+        (tr("الشاشة", "Screen"), [
+            ("mirror", tr("عرض الشاشة", "Mirror screen")),
+            ("dex", tr("سطح مكتب DeX (شاشة افتراضية)",
+                       "DeX desktop (virtual display)")),
+        ] + hdmi + [
+            ("screen_off", tr("إطفاء الشاشة (تحكم لابتوب فقط)",
+                              "Screen off (laptop only)")),
+            ("screen_on", tr("تشغيل الشاشة", "Screen on")),
+        ]),
+        (tr("التحكم", "Control"), [
+            ("input", tr("إدخال فقط: ماوس وكيبورد بلا شاشة",
+                         "Input only: mouse + keyboard, no screen")),
+            ("kbd_settings", tr("ضبط كيبورد الهاتف (لوضع UHID)",
+                                "Phone keyboard settings (for UHID)")),
+        ]),
+        (tr("التقاط", "Capture"), [
+            ("screenshot", tr("لقطة شاشة", "Screenshot")),
+            ("record", tr(f"تسجيل شاشة ({RECORD_SECONDS} ثانية)",
+                          f"Record screen ({RECORD_SECONDS}s)")),
+        ]),
+        (tr("الجهاز", "Device"), [
+            ("info", tr("معلومات الجهاز", "Device info")),
+            ("rename", tr("تسمية...", "Rename...")),
+        ] + link),
+    ]
+
+
+def ordered_device_rows(rows):
+    """Online first, then the ones needing an action, then offline - each
+    group alphabetical, so a device never jumps around between refreshes."""
+    def key(r):
+        if r["online"]:
+            group = 0
+        elif r["state"] in ("unauthorized", "offline"):
+            group = 1
+        else:
+            group = 2
+        return (group, (r.get("label") or "").lower(),
+                r.get("target") or r.get("known_target") or "")
+    return sorted(rows, key=key)
+
+
 class Tray(QSystemTrayIcon):
     op_done = pyqtSignal(str, str)
     op_refresh = pyqtSignal()
@@ -1911,37 +2755,37 @@ class Tray(QSystemTrayIcon):
         self.header = self.menu.addAction("")
         self.header.setEnabled(False)
         self.sep1 = self.menu.addSeparator()
-        act_recon = self.menu.addAction(tr("إعادة اتصال الكل",
-                                           "Reconnect all"))
-        act_recon.triggered.connect(self.reconnect_all)
-        act_usb = self.menu.addAction(tr("توصيل جهاز عبر USB",
-                                         "Connect a device over USB"))
-        act_usb.triggered.connect(lambda: self.usb_connect_flow())
-        act_pair = self.menu.addAction(tr("اقتران لاسلكي (بدون كابل)",
-                                          "Wireless pairing (no cable)"))
-        act_pair.triggered.connect(lambda: PairDialog().exec_())
-        act_qr = self.menu.addAction(tr("اقتران برمز QR (مسح تلقائي)",
-                                        "QR pairing (auto-scan)"))
-        act_qr.triggered.connect(
-            lambda: PairDialog(start_tab="scan").exec_())
-        act_apk = self.menu.addAction(tr("تثبيت ملفات APK",
-                                         "Install APK files"))
-        act_apk.triggered.connect(lambda: self.install_flow(None))
-        act_zone = self.menu.addAction(tr("منطقة إفلات APK",
-                                          "APK drop-zone"))
-        act_zone.triggered.connect(self.toggle_dropzone)
-        act_disc = self.menu.addAction(tr("فصل الكل", "Disconnect all"))
-        act_disc.triggered.connect(self.disconnect_all)
-        self.sep2 = self.menu.addSeparator()
-        act_doc = self.menu.addAction(tr("فحص النظام", "Doctor"))
-        act_doc.triggered.connect(self.doctor)
-        act_set = self.menu.addAction(tr("الإعدادات", "Settings"))
-        act_set.triggered.connect(lambda: SettingsDialog().exec_())
-        act_log = self.menu.addAction(tr("عرض السجل", "Open log"))
-        act_log.triggered.connect(lambda: open_in_file_manager(LOG_FILE))
-        self.menu.addSeparator()
-        act_quit = self.menu.addAction(tr("إنهاء", "Quit"))
-        act_quit.triggered.connect(QApplication.quit)
+        handlers = {
+            "reconnect_all": self.reconnect_all,
+            "usb_connect": lambda: self.usb_connect_flow(),
+            "pair_code": lambda: PairDialog().exec_(),
+            "pair_qr": lambda: PairDialog(start_tab="scan").exec_(),
+            "disconnect_all": self.disconnect_all,
+            "install_apk": lambda: self.install_flow(None),
+            "drop_zone": self.toggle_dropzone,
+            "settings": lambda: SettingsDialog().exec_(),
+            "doctor": self.doctor,
+            "open_log": lambda: open_in_file_manager(LOG_FILE),
+            "quit": QApplication.quit,
+        }
+        for n, (_, items) in enumerate(main_menu_sections()):
+            if n:
+                self.menu.addSeparator()
+            self._fill(self.menu, items, handlers)
+
+    def _fill(self, menu, items, handlers):
+        """Add (key, label[, children]) items to menu, wired by key."""
+        for item in items:
+            key, label = item[0], item[1]
+            if len(item) > 2:
+                sub = QMenu(label, menu)
+                self._fill(sub, item[2], handlers)
+                menu.addMenu(sub)
+                continue
+            act = menu.addAction(label)
+            fn = handlers.get(key)
+            if fn is not None:
+                act.triggered.connect(lambda _=False, f=fn: f())
 
     def ensure_dropzone(self):
         if self._dropzone is None:
@@ -2264,7 +3108,7 @@ class Tray(QSystemTrayIcon):
         self.device_actions = []
 
         aliases = S.get("aliases") or {}
-        rows = self.view
+        rows = ordered_device_rows(self.view)
         online, unready, offline = [], [], []
         for r in rows:
             if r["online"]:
@@ -2286,37 +3130,46 @@ class Tray(QSystemTrayIcon):
             sub = QMenu(f"{r['label']}{bat}  [{r['tag']}]", self.menu)
             a = self.menu.addMenu(sub)
             target, label = r["target"], r["label"]
-            sub.addAction(tr("عرض الشاشة (scrcpy)", "Mirror screen (scrcpy)"))\
-                .triggered.connect(lambda _, t=target: self.run_scrcpy(t))
-            sub.addAction(tr("إطفاء الشاشة (تحكم لابتوب فقط)",
-                             "Screen off (laptop only)"))\
-                .triggered.connect(
-                    lambda _, t=target: self.run_scrcpy_screen_off(t))
-            sub.addAction(tr("تشغيل الشاشة", "Screen on"))\
-                .triggered.connect(
-                    lambda _, t=target: self.turn_screen_on(t))
-            sub.addAction(tr("لقطة شاشة", "Screenshot")).triggered.connect(
-                lambda _, t=target, m=label: self.screenshot(t, m))
-            sub.addAction(tr(f"تسجيل شاشة ({RECORD_SECONDS} ثانية)",
-                             f"Record screen ({RECORD_SECONDS}s)"))\
-                .triggered.connect(
-                lambda _, t=target, m=label: self.record_screen(t, m))
-            sub.addAction(tr("معلومات الجهاز", "Device info"))\
-                .triggered.connect(
-                lambda _, t=target, m=label: self.show_info_safe(t, m))
-            sub.addAction(tr("تسمية", "Rename")).triggered.connect(
-                lambda _, s=r["serial"] or target:
-                    self.rename_device(s, aliases.get(s, "")))
-            if not r["net_target"] and r["usb_target"]:
-                sub.addAction(tr("تحويل إلى اتصال لاسلكي",
-                                 "Switch to wireless"))\
-                    .triggered.connect(
-                        lambda _, s=r["usb_target"]: self.usb_connect_flow(s))
-            if r["net_target"]:
-                sub.addAction(tr("فصل مؤقت", "Disconnect"))\
-                    .triggered.connect(
-                        lambda _, t=r["net_target"], s=r["serial"]:
-                            self.drop_one(t, s))
+            usb, net = r["usb_target"], r["net_target"]
+            serial = r["serial"] or target
+            handlers = {
+                "mirror": lambda t=target, u=usb, n=net:
+                    self.run_scrcpy(t, u, n),
+                "dex": lambda t=target, u=usb, n=net:
+                    self.run_desktop(t, u, n),
+                "dex_hdmi": lambda t=target, u=usb, n=net:
+                    self.run_dex_hdmi(t, u, n),
+                "screen_off": lambda t=target, u=usb, n=net:
+                    self.run_scrcpy_screen_off(t, u, n),
+                "screen_on": lambda t=target: self.turn_screen_on(t),
+                "input": lambda t=target: self.toggle_input_mode(t),
+                "kbd_settings": lambda t=target: self.open_input_settings(t),
+                "screenshot": lambda t=target, m=label: self.screenshot(t, m),
+                "record": lambda t=target, m=label: self.record_screen(t, m),
+                "info": lambda t=target, m=label: self.show_info_safe(t, m),
+                "rename": lambda s_=serial:
+                    self.rename_device(s_, aliases.get(s_, "")),
+                "to_wireless": lambda s_=usb: self.usb_connect_flow(s_),
+                "disconnect": lambda t=net, s_=r["serial"]:
+                    self.drop_one(t, s_),
+            }
+            for n, (title, items) in enumerate(device_menu_sections(r)):
+                if n:
+                    sub.addSeparator()
+                self._fill(sub, items, handlers)
+            self._add(a)
+
+        # needing an action comes before plain offline: it is fixable now
+        for r in unready:
+            explain = {
+                "unauthorized": tr("غير مصرّح - اقبل النافذة على الهاتف",
+                                   "unauthorized - accept the prompt on the "
+                                   "phone"),
+                "offline": tr("الاتصال معلّق - أعد التوصيل",
+                              "transport offline - reconnect it"),
+            }.get(r["state"], r["state"])
+            a = self.menu.addAction(f"{r['label']} - {explain}")
+            a.setEnabled(False)
             self._add(a)
 
         for r in offline:
@@ -2331,18 +3184,6 @@ class Tray(QSystemTrayIcon):
                         self.reconnect_one(tt, ss))
             sub.addAction(tr("حذف من المحفوظات", "Forget device"))\
                 .triggered.connect(lambda _, tt=target: self.remove_saved(tt))
-            self._add(a)
-
-        for r in unready:
-            explain = {
-                "unauthorized": tr("غير مصرّح - اقبل النافذة على الهاتف",
-                                   "unauthorized - accept the prompt on the "
-                                   "phone"),
-                "offline": tr("الاتصال معلّق - أعد التوصيل",
-                              "transport offline - reconnect it"),
-            }.get(r["state"], r["state"])
-            a = self.menu.addAction(f"{r['label']} - {explain}")
-            a.setEnabled(False)
             self._add(a)
 
     def show_info_safe(self, target, model):
@@ -2646,16 +3487,64 @@ class Tray(QSystemTrayIcon):
                tr(f"تم حذف {target}", f"Removed {target}"))
         self.kick_refresh()
 
-    def run_scrcpy(self, target):
+    def _video_target(self, target, usb="", net=""):
+        """The link the transport setting picks; None when forced+missing."""
+        if not usb and not net:
+            return target
+        mode = S.get("transport")
+        if mode not in TRANSPORT_MODES:
+            mode = "auto"
+        pick = pick_transport(mode, usb, net)
+        if pick is None:
+            notify(tr("النقل المفروض غير متاح", "Forced transport unavailable"),
+                   tr(f"لا يوجد اتصال {mode} لهذا الجهاز",
+                      f"No {mode} link for this device"))
+        return pick
+
+    def run_scrcpy(self, target, usb="", net=""):
         def job():
-            if launch_scrcpy(target, str(S.get("scrcpy_args") or "")):
+            pick = self._video_target(target, usb, net)
+            if not pick:
+                return
+            if phone_sessions((pick, usb, net), ("mirror", "input")):
+                notify(tr("Scrcpy يعمل بالفعل", "Scrcpy already running"),
+                       pick)
+                return
+            if launch_scrcpy(pick, str(S.get("scrcpy_args") or "")):
+                via = "USB" if pick == usb and usb else "Wi-Fi"
                 self.op_done.emit("scrcpy",
-                                  tr("جارٍ عرض الشاشة...", "Mirroring..."))
+                                  tr(f"جارٍ عرض الشاشة عبر {via}...",
+                                     f"Mirroring over {via}..."))
         self.run_job(job)
 
-    def run_scrcpy_screen_off(self, target):
+    def run_desktop(self, target, usb="", net=""):
         def job():
-            if launch_scrcpy_screen_off(target):
+            pick = self._video_target(target, usb, net)
+            if not pick:
+                return
+            ok, msg = launch_desktop(pick, (usb, net))
+            if ok:
+                self.op_done.emit("scrcpy", msg)
+            else:
+                notify(tr("الشاشة الافتراضية", "Virtual display"), msg)
+        self.run_job(job)
+
+    def run_dex_hdmi(self, target, usb="", net=""):
+        def job():
+            pick = self._video_target(target, usb, net)
+            ok, msg = toggle_dex_hdmi(pick)
+            if ok:
+                self.op_done.emit("scrcpy", msg)
+            else:
+                notify(tr("DeX عبر HDMI", "DeX over HDMI"), msg)
+        self.run_job(job)
+
+    def run_scrcpy_screen_off(self, target, usb="", net=""):
+        def job():
+            pick = self._video_target(target, usb, net)
+            if not pick:
+                return
+            if launch_scrcpy_screen_off(pick):
                 self.op_done.emit(
                     "scrcpy",
                     tr("الشاشة طافية - تحكم لابتوب فقط",
@@ -2672,6 +3561,36 @@ class Tray(QSystemTrayIcon):
                     "scrcpy",
                     tr("تعذر تشغيل الشاشة - تحقق من الاتصال",
                        "Could not turn screen on - check the connection"))
+        self.run_job(job)
+
+    def toggle_input_mode(self, target):
+        def job():
+            if toggle_input(target):
+                self.op_done.emit(
+                    "input",
+                    tr("إدخال فقط: الماوس والكيبورد على الهاتف، بلا شاشة",
+                       "Input only: mouse and keyboard on the phone, "
+                       "no screen"))
+            else:
+                self.op_done.emit(
+                    "input",
+                    tr("رجع التحكم للكمبيوتر",
+                       "Control back on the computer"))
+        self.run_job(job)
+
+    def open_input_settings(self, target):
+        def job():
+            if open_physical_keyboard_settings(target):
+                self.op_done.emit(
+                    "scrcpy",
+                    tr("افتح الإعدادات الظاهرة على شاشة الهاتف",
+                       "Settings opened on the phone screen"))
+            else:
+                self.op_done.emit(
+                    "scrcpy",
+                    tr("تعذر فتح إعدادات الكيبورد - تحقق من الاتصال",
+                       "Could not open keyboard settings - check the "
+                       "connection"))
         self.run_job(job)
 
     def doctor(self):
