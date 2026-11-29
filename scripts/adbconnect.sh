@@ -12,7 +12,7 @@
 set -uo pipefail
 IFS=$'\n\t'
 
-readonly VERSION="15.3.0"
+readonly VERSION="15.3.1"
 readonly SCRIPT_NAME="${0##*/}"
 # absolute path, so a detached failover supervisor can re-run this script
 _SP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)

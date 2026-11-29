@@ -14,14 +14,28 @@ and reboots, and mirrors screens through scrcpy.
 
 ## Demo
 
-![Tray menu: every device in one row, whatever its transport](docs/demo/tray.png)
+![Tray menu: one row per phone, with its battery and how it is connected](docs/demo/tray.png)
 
-Two phones connected at once - one over USB, one wireless - each with its
-own submenu.
+One row per phone, whatever it is connected through: the Galaxy S24 Ultra is
+on USB and Wi-Fi at once, the Pixel 8 on Wi-Fi, and the saved tablet that is
+out of reach is being reconnected automatically. Each phone's submenu groups
+Screen, Control, Capture and Device actions.
 
-![Wireless pairing wizard for Android 11+](docs/demo/pairing.png)
+<p>
+  <img src="docs/demo/pairing.png" width="49%" alt="Pairing window: readiness checklist and a scannable QR code">
+  <img src="docs/demo/settings.png" width="49%" alt="Settings window, Connection tab">
+</p>
 
-The pairing wizard checks that the phone is ready before you pair.
+**Pairing** (left) checks that the phone is ready, then shows a QR code for
+*Pair device with QR code* on the phone. It pairs, connects the phone that
+paired and verifies the link, with a countdown and **Try again**.
+**Settings** (right) holds every option in four tabs, with validation.
+
+![About window: version, install kind and tool versions](docs/demo/about.png)
+
+The screenshots are rendered from the real tray code with fake phones:
+`QT_QPA_PLATFORM=offscreen python3 docs/demo/render_demo.py` (Arabic copies
+end in `.ar.png`).
 
 ## How it connects
 
@@ -77,7 +91,7 @@ consuming the whole retry budget.
 | Several devices connected at the same time | yes | yes |
 | One menu row per physical device, whatever it is connected through | yes | - |
 | Manual pause: a device you disconnect stays offline until you reconnect it | yes | yes |
-| Wireless pairing wizard for Android 11+ with a readiness checklist | yes | yes |
+| Wireless pairing for Android 11+ by QR code or pairing code, with a readiness checklist; connects the phone that paired | yes | yes |
 | Low-latency screen mirroring per device (scrcpy) | yes | - |
 | UHID keyboard: PC keyboard as a physical device, mouse keeps scrcpy's free default | yes | yes |
 | Input only: control the phone with the PC mouse/keyboard, nothing mirrored | yes | yes |
@@ -91,8 +105,9 @@ consuming the whole retry budget.
 | Device info: battery, storage, Android version, addresses | yes | - |
 | Device aliases | yes | - |
 | Environment doctor: adb, scrcpy, mDNS, network, watch service | yes | yes |
-| Arabic and English interface | yes | yes |
-| Update check against GitHub releases | yes | - |
+| Settings window with every option in tabs, validated | yes | - |
+| Arabic (right-to-left) and English interface | yes | yes |
+| Update check against GitHub releases, one-click update, About window | yes | `update` |
 
 ## Requirements
 
@@ -523,6 +538,8 @@ adb-wireless-manager/
     workflows/ci.yml       Tests on Linux/Windows/macOS, lint, release gate
     workflows/release.yml  Tag -> verify -> binaries -> GitHub release
     dependabot.yml         Weekly updates for actions and Python pins
+  docs/demo/
+    render_demo.py     Renders the README screenshots (fake phones)
   CHANGELOG.md         What changed in each release
   install.sh           Linux and macOS installer
   uninstall.sh         Linux uninstaller

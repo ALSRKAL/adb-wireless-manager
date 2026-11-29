@@ -3617,6 +3617,29 @@ class RtlAndPairUiTests(unittest.TestCase):
                   adbtray.AboutDialog(versions=["adb: 1"])):
             self.assertEqual(d.layoutDirection(), Qt.LeftToRight)
 
+    def test_arabic_readiness_reads_right_to_left(self):
+        # "[ OK ]" is Latin; without a leading RLM Qt laid it out LTR
+        items = [(True, "خيارات المطوّر مفعّلة", "Developer options enabled")]
+        adbtray.S.data["lang"] = "ar"
+        d = adbtray.PairDialog()
+        d._stop_scan = True
+        d._on_readiness(items)
+        self.assertTrue(d.readiness.text().startswith("‏"))
+        adbtray.S.data["lang"] = "en"
+        d._on_readiness(items)
+        self.assertFalse(d.readiness.text().startswith("‏"))
+
+    def test_settings_checkboxes_span_the_form(self):
+        # in the field column alone a long label was cut off
+        from PyQt5.QtWidgets import QCheckBox, QFormLayout
+        d = adbtray.SettingsDialog()
+        for key, w in d.fields.items():
+            if not isinstance(w, QCheckBox):
+                continue
+            form = w.parentWidget().layout()
+            row, role = form.getWidgetPosition(w)
+            self.assertEqual(role, QFormLayout.SpanningRole, key)
+
     @unittest.skipUnless(importlib.util.find_spec("qrcode"),
                          "qrcode not installed")
     def test_qr_is_crisp_on_an_integer_module_grid(self):
