@@ -2452,6 +2452,177 @@ class SpacedTransportNameTests(unittest.TestCase):
         self.assertNotIn("$p = $line -split '\\s+'", ps_src)
 
 
+class AutoReconnectTests(unittest.TestCase):
+    """Every dropped link comes back by itself, unless the user paused it."""
+
+    def _row(self, serial, online=False, net="", usb="", known="1.2.3.4:5555",
+             state=None, label=None):
+        return {"serial": serial, "online": online, "net_target": net,
+                "usb_target": usb, "known_target": known, "state": state,
+                "label": label or serial, "suspended": False}
+
+    def test_plan_scenarios(self):
+        view = [
+            self._row("DROPPED"),                                 # Wi-Fi lost
+            self._row("ONLINE", online=True, net="9.9.9.9:5555"),  # fine
+            self._row("PAUSED"),                                  # user's pause
+            self._row("CABLE", online=True, usb="CABLE"),         # USB only now
+            self._row("NEVERWIFI", online=True, usb="N", known=""),
+            self._row("AUTH", state="unauthorized"),
+            self._row("BACKOFF"),
+        ]
+        state = {"BACKOFF": (2, 200.0)}
+        due = adbtray.heal_plan(view, {"PAUSED"}, state, now=100.0)
+        self.assertEqual([r["serial"] for r in due], ["DROPPED", "CABLE"])
+        due = adbtray.heal_plan(view, {"PAUSED"}, state, now=201.0)
+        self.assertIn("BACKOFF", [r["serial"] for r in due])
+
+    def test_backoff_grows_and_caps(self):
+        self.assertEqual([adbtray.heal_backoff(n) for n in range(7)],
+                         [5, 10, 20, 40, 60, 60, 60])
+        self.assertLessEqual(max(adbtray.HEAL_BACKOFF_SEC), 60)
+
+    def test_every_wireless_link_of_a_phone(self):
+        devices = [
+            {"serial": "192.168.0.4:46337", "state": "device"},
+            {"serial": "adb-R5CX15D4P7P-tuHpkT._adb-tls-connect._tcp",
+             "state": "device"},
+            {"serial": "R5CX15D4P7P", "state": "device"},          # USB
+            {"serial": "192.168.0.9:5555", "state": "device"},     # other
+            {"serial": "192.168.0.5:5555", "state": "offline"},
+        ]
+        serials = {"192.168.0.4:46337": "R5CX15D4P7P",
+                   "192.168.0.9:5555": "OTHER"}
+        self.assertEqual(
+            adbtray.wireless_links_of("r5cx15d4p7p", devices, serials),
+            ["192.168.0.4:46337",
+             "adb-R5CX15D4P7P-tuHpkT._adb-tls-connect._tcp"])
+
+    def _tray(self, view, devices=(), serials=None):
+        t = adbtray.Tray.__new__(adbtray.Tray)
+        t.view, t.devices, t.serials = list(view), list(devices), serials or {}
+        t.suspended = set()
+        t._heal_state, t._heal_notified = {}, set()
+        t.op_refresh = mock.Mock()
+        return t
+
+    def _pass(self, tray, paused=(), attach=(True, "1.2.3.4:5555", ""),
+              lock=True, now=100.0):
+        lock_cm = mock.MagicMock()
+        lock_cm.__enter__.return_value = lock
+        with mock.patch.object(adbtray, "suspended_serials",
+                               return_value=list(paused)), \
+             mock.patch.object(adbtray, "heal_lock", return_value=lock_cm), \
+             mock.patch.object(adbtray, "sh") as sh, \
+             mock.patch.object(adbtray, "notify") as note, \
+             mock.patch.object(adbtray, "log"), \
+             mock.patch.object(adbtray.Tray, "_attach",
+                               return_value=attach) as att, \
+             mock.patch.object(adbtray.Tray, "_heal_over_cable",
+                               return_value=None) as cable:
+            tray.heal_pass(now=now)
+            return sh, note, att, cable
+
+    def test_dropped_phone_comes_back_and_user_is_told(self):
+        t = self._tray([self._row("DROPPED")])
+        t._heal_notified.add("DROPPED")
+        sh, note, att, _ = self._pass(t)
+        att.assert_called_once()
+        self.assertEqual(t._heal_state, {})
+        note.assert_called_once()
+        t.op_refresh.emit.assert_called_once()
+
+    def test_failure_backs_off(self):
+        t = self._tray([self._row("AWAY")])
+        self._pass(t, attach=(False, "1.2.3.4:5555", "no route"), now=100.0)
+        self.assertEqual(t._heal_state["AWAY"], (1, 105.0))
+        _, _, att, _ = self._pass(t, attach=(False, "x", "no"), now=101.0)
+        att.assert_not_called()                     # still backing off
+        self._pass(t, attach=(False, "x", "no"), now=106.0)
+        self.assertEqual(t._heal_state["AWAY"], (2, 116.0))
+
+    def test_watch_service_holding_the_lock_is_left_alone(self):
+        t = self._tray([self._row("DROPPED")])
+        _, _, att, _ = self._pass(t, lock=False)
+        att.assert_not_called()
+
+    def test_paused_phone_is_kept_off_even_if_adb_reattached_it(self):
+        devices = [{"serial": "adb-PAUSED-x._adb-tls-connect._tcp",
+                    "state": "device"}]
+        t = self._tray([self._row("PAUSED", online=True,
+                                  net="adb-PAUSED-x._adb-tls-connect._tcp")],
+                       devices)
+        sh, _, att, _ = self._pass(t, paused=["paused"])
+        sh.assert_called_once_with(
+            ["adb", "disconnect", "adb-PAUSED-x._adb-tls-connect._tcp"], 6)
+        att.assert_not_called()
+
+    def test_cable_path_when_wireless_debugging_went_off(self):
+        t = self._tray([self._row("CABLE", online=True, usb="CABLE")])
+        lock_cm = mock.MagicMock()
+        lock_cm.__enter__.return_value = True
+        with mock.patch.object(adbtray, "suspended_serials", return_value=[]), \
+             mock.patch.object(adbtray, "heal_lock", return_value=lock_cm), \
+             mock.patch.object(adbtray, "log"), \
+             mock.patch.object(adbtray, "notify"), \
+             mock.patch.object(adbtray.Tray, "_attach",
+                               return_value=(False, "x", "refused")), \
+             mock.patch.object(adbtray.Tray, "_heal_over_cable",
+                               return_value=(True, "9.9.9.9:4444", "")) as c:
+            t.heal_pass(now=1.0)
+        c.assert_called_once()
+        self.assertEqual(t._heal_state, {})
+
+    def test_loss_is_announced_not_asked_when_automatic(self):
+        t = self._tray([])
+        with mock.patch.object(adbtray, "S") as s, \
+             mock.patch.object(adbtray, "notify") as note, \
+             mock.patch.object(adbtray, "actionable_notify") as ask:
+            s.get.side_effect = dict(adbtray.DEFAULT_SETTINGS,
+                                     lang="en").get
+            t._loss_handler("SER", "Phone", "1.2.3.4:5555")
+        ask.assert_not_called()
+        note.assert_called_once()
+        self.assertIn("SER", t._heal_notified)
+        self.assertTrue(adbtray.DEFAULT_SETTINGS["auto_reconnect"])
+
+    def test_disconnect_drops_every_link_of_the_phone(self):
+        t = self._tray([], serials={"192.168.0.4:46337": "R5CX"})
+        t.run_job = lambda job, **kw: job()
+        t.kick_refresh = mock.Mock()
+        t._label_for = mock.Mock(return_value="S24")
+        devices = [{"serial": "192.168.0.4:46337", "state": "device"},
+                   {"serial": "adb-R5CX-a._adb-tls-connect._tcp",
+                    "state": "device"}]
+        with mock.patch.object(adbtray, "list_devices", return_value=devices), \
+             mock.patch.object(adbtray, "suspend_add") as sus, \
+             mock.patch.object(adbtray, "sh") as sh, \
+             mock.patch.object(adbtray, "notify"):
+            t.drop_one("192.168.0.4:46337", "R5CX")
+        sus.assert_called_once_with("R5CX")
+        dropped = sorted(c.args[0][2] for c in sh.call_args_list)
+        self.assertEqual(dropped, ["192.168.0.4:46337",
+                                   "adb-R5CX-a._adb-tls-connect._tcp"])
+
+    def test_heal_lock_shares_the_cli_lock_file(self):
+        if adbtray.IS_WINDOWS:
+            self.skipTest("POSIX lock")
+        self.assertTrue(adbtray.HEAL_LOCK_FILE.endswith(
+            f"adbconnect.{os.getuid()}.lock"))
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(adbtray, "HEAL_LOCK_FILE",
+                               os.path.join(d, "l.lock")):
+            with adbtray.heal_lock() as first:
+                self.assertTrue(first)
+                import fcntl
+                fd = os.open(adbtray.HEAL_LOCK_FILE, os.O_RDWR)
+                try:
+                    with self.assertRaises(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+
+
 class MenuLayoutTests(unittest.TestCase):
     """The tray menu is built from ordered data, not added ad hoc."""
 
@@ -2701,6 +2872,64 @@ echo "LABEL:$(device_label {_shq(SPACED)})"
         self.assertEqual(usb, ["RZCN8017T9E\tdevice", "ABC123\tunauthorized"])
         self.assertIn("STATE:device", lines)
         self.assertIn("LABEL:SM_N986B", lines)
+
+    def _cli(self, body):
+        script = sh_functions("is_net_transport", "adb_rows", "ready_targets",
+                              "wireless_links_of", "drop_links",
+                              "keep_paused_off", "action_disconnect") + r"""
+LOG_FILE=/dev/null; DROPPED=()
+t() { printf '%s' "$1"; }
+log() { :; }
+suspend_add() { echo "SUSPEND $1"; }
+suspended_serials() { printf '%s\n' PAUSED; }
+serial_of_target() { case "$1" in 192.168.0.4:*) echo R5CX ;;
+                                  192.168.0.9:*) echo OTHER ;; esac; }
+adbc() {
+    if [[ "$1" == devices ]]; then
+        printf 'List of devices attached\n192.168.0.4:46337\tdevice\n'
+        printf 'adb-R5CX-a._adb-tls-connect._tcp\tdevice\n'
+        printf 'adb-PAUSED-z (2)._adb-tls-connect._tcp\tdevice\n'
+        printf '192.168.0.9:5555\tdevice\nR5CX\tdevice\n'
+    elif [[ "$1" == disconnect ]]; then echo "DROP ${2:-ALL}" >&3; fi
+}
+exec 3>&1
+""" + body
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.strip().split("\n")
+
+    def test_cli_reconnect_one_phone_matching(self):
+        script = sh_functions("known_device_matches") + r"""
+for w in "" r5cx 192.168.0.4 192.168.0.4:46337 RZCN 192.168.0.40; do
+    known_device_matches "$w" R5CX 192.168.0.4:46337 && echo "$w:yes" \
+        || echo "$w:no"
+done
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.split(), [
+            ":yes", "r5cx:yes", "192.168.0.4:yes", "192.168.0.4:46337:yes",
+            "RZCN:no", "192.168.0.40:no"])
+
+    def test_watch_service_survives_and_spares_the_adb_server(self):
+        unit = _read("install.sh")
+        self.assertIn("Restart=always", unit)
+        self.assertIn("KillMode=process", unit)
+
+    def test_cli_wireless_links_of_a_phone(self):
+        self.assertEqual(self._cli("wireless_links_of r5cx"),
+                         ["192.168.0.4:46337",
+                          "adb-R5CX-a._adb-tls-connect._tcp"])
+
+    def test_cli_disconnect_drops_every_link(self):
+        out = self._cli("action_disconnect 192.168.0.4:46337")
+        self.assertIn("SUSPEND R5CX", out)
+        self.assertEqual(sorted(l for l in out if l.startswith("DROP")),
+                         ["DROP 192.168.0.4:46337",
+                          "DROP adb-R5CX-a._adb-tls-connect._tcp"])
+
+    def test_cli_keeps_a_paused_phone_off(self):
+        self.assertEqual(self._cli("keep_paused_off"),
+                         ["DROP adb-PAUSED-z (2)._adb-tls-connect._tcp"])
 
     def test_failover_only_on_a_real_unplug(self):
         script = sh_functions("should_failover") + r"""

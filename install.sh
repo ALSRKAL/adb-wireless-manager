@@ -160,8 +160,13 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=$(command -v bash || echo /bin/bash) "$CLI" watch
-Restart=on-failure
-RestartSec=15
+# always: the healing loop must survive anything, not only a crash
+Restart=always
+RestartSec=10
+# Stop only the loop itself. The adb server it may have started daemonizes
+# into this unit's cgroup; the default (control-group) killed it on every
+# restart or update and dropped every phone and every mirror with it.
+KillMode=process
 
 [Install]
 WantedBy=default.target

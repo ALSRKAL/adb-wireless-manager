@@ -3,6 +3,42 @@
 Every release is listed here, newest first. The section for a version is
 also the text of its GitHub release, so the tray's "What's new" shows it.
 
+## 15.1.0 - 2026-11-30
+
+### Always reconnects - unless you disconnected it
+
+- **The tray heals by itself** on every system: a dropped wireless link
+  comes back within seconds, with no question asked (it used to only offer
+  "Reconnect now?"). Retries back off from 5 s to 60 s while a phone is away,
+  and you are told when it is lost and when it is back.
+- **Your disconnect is respected everywhere.** Disconnecting a phone (tray
+  or CLI) now drops every wireless link it has - with two links up, one
+  used to stay - and the phone stays off even when adb re-attaches it by
+  itself after a Wi-Fi rejoin or a reboot, until you reconnect it.
+- Wireless debugging switched off by Android while the cable is in: the tray
+  switches it back on and reconnects (never `adb tcpip`).
+- `reconnect <serial|ip>` brings back one phone without unpausing the others.
+- The watch service restarts after anything (`Restart=always`) and no longer
+  takes the adb server down with it on a restart or an update
+  (`KillMode=process`) - before, every phone and mirror dropped.
+- The tray and the watch service share one lock and never race for a phone;
+  a phone already reachable over another of its links is not linked twice.
+
+Verified live: a dropped link came back in 7 s, a killed adb server in 17 s,
+a crashed watch service in 10 s with every phone still connected; a phone
+disconnected from the tray or the CLI stayed off for 45-60 s and came back
+in 1-6 s when reconnected.
+
+### دائمًا يعود الاتصال - إلا إذا فصلته أنت
+
+- الأيقونة تعيد الاتصال بنفسها على كل الأنظمة خلال ثوانٍ دون سؤال، وتخبرك عند
+  الانقطاع وعند العودة.
+- الفصل من الأيقونة أو سطر الأوامر يقطع كل اتصالات الهاتف اللاسلكية، ويبقى
+  مفصولًا حتى لو أعاد adb ربطه بنفسه، إلى أن تعيده أنت.
+- `reconnect <serial|ip>` يعيد هاتفًا واحدًا دون إلغاء إيقاف الآخرين.
+- خدمة المراقبة تعود بعد أي توقف، ولم تعد تُسقط خادم adb وكل الأجهزة عند
+  إعادة تشغيلها أو تحديثها.
+
 ## 15.0.1 - 2026-11-30
 
 - Fixed: a phone could appear twice in the tray, once of them offline. adb
