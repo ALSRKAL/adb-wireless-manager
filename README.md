@@ -133,6 +133,10 @@ tray) and `Samsung DeX (ADB Wireless)`. The DeX entry has no terminal, so it
 runs with `--notify`: its result and any error appear as a desktop
 notification. `uninstall.sh` removes both.
 
+On Windows, `install.ps1` creates the login shortcut and a Start Menu entry
+(`ADB Wireless Manager`). `uninstall.ps1` removes both shortcuts and stops the
+running tray; settings and saved devices are kept.
+
 After updating the project, restart the tray (Quit from its menu, then start
 `ADB Wireless Manager` again) - a tray that is already running keeps the old
 menu until it restarts.
@@ -153,8 +157,16 @@ powershell -File scripts\adbconnect.ps1 connect    # Windows
 
 3. Unplug. The device is saved.
 
-On Android 11 and newer you can skip the cable entirely: use
-`Wireless pairing (no cable)` in the tray, or `adbconnect.sh pair`.
+On Android 11 and newer you can skip the cable entirely. In the tray open
+`Add a device → QR pairing (auto-scan)`: you get the numbered phone steps, an
+async readiness checklist, a crisp pairing QR, a 180-second countdown and the
+live pairing result. The scan starts as soon as that tab is opened, and the
+connect step only targets the phone at the pairing host - never another
+paired phone that happens to advertise first. If it times out, `Try again`
+generates fresh credentials and a new QR. If you prefer typing,
+`Wireless pairing with a code` keeps the dialog open while it pairs, then
+shows the real adb result. From the CLI, `adbconnect.sh pair` matches the
+pairing host the same way.
 
 ### After that
 
@@ -170,7 +182,9 @@ amber waiting for you, blue paused by you, grey offline) and a title with its
 name, battery and link ("USB + Wi-Fi"), and every item carries its icon from
 your desktop's icon theme.
 
-The menu is laid out in fixed groups, so nothing moves between refreshes:
+The menu is laid out in fixed groups, so nothing moves between refreshes. With
+the language set to Arabic the tray, its menus and every dialog switch to a
+right-to-left layout:
 
 | Part | Contents |
 |------|----------|
@@ -179,7 +193,7 @@ The menu is laid out in fixed groups, so nothing moves between refreshes:
 | Connect | Reconnect all, Add a device (USB cable, pairing code, QR), Disconnect all |
 | Apps | Install APK files, APK drop zone |
 | Update (only when a new release exists, shown first) | Update to vX.Y.Z and restart, What's new |
-| Tools | Settings, Doctor, Open log, Check for updates |
+| Tools | Settings, Doctor, Open log, Check for updates, About |
 | | Quit |
 
 From the command line:
@@ -450,7 +464,13 @@ From the command line, `adbconnect.sh update` does the same for a clone.
 ## Configuration
 
 The tray and the CLI share `~/.config/adbconnect/settings.json`, written by the
-tray's settings window. The bash CLI also reads `KEY=VALUE` overrides from
+tray's settings window. That window is grouped into **General**,
+**Connection**, **Mirror and DeX**, and **HDMI capture** (Linux only), and
+covers every setting below. It validates the virtual display size before
+saving, warns when an scrcpy flag cannot work with a virtual display, and
+offers to restart `adbwatch` after the watch interval changes. **Tools →
+About** shows the version, install kind and path, and the adb/scrcpy/ffplay
+versions. The bash CLI also reads `KEY=VALUE` overrides from
 `~/.config/adbconnect/config`:
 
 | Key | Default | Meaning |
@@ -461,6 +481,8 @@ tray's settings window. The bash CLI also reads `KEY=VALUE` overrides from
 | `MDNS_WAIT` | 20 | Seconds to wait for an mDNS advert |
 | `WATCH_INTERVAL` | 20 | Seconds between healing passes of the watch service (the tray checks every 5 s) |
 | `auto_reconnect` (tray, `settings.json`) | true | Reconnect dropped links without asking; false brings back the "Reconnect now?" prompt |
+| `check_updates` (tray) | true | Ask GitHub for a newer release every 6 hours and on demand |
+| `show_dropzone` (tray) | false | Show the APK drop zone when the tray starts |
 | `AUTO_SCRCPY` | true | Launch scrcpy after a successful connect |
 | `LOW_LATENCY` | true | Mirror at 60 fps with a short audio buffer; false restores scrcpy defaults |
 | `HID_MODE` | false | Mirror with a UHID keyboard (real device, like OTG; scrcpy 2.4+). The mouse keeps scrcpy's default: free pointer, click inside the window = touch |
@@ -505,6 +527,7 @@ adb-wireless-manager/
   install.sh           Linux and macOS installer
   uninstall.sh         Linux uninstaller
   install.ps1          Windows installer
+  uninstall.ps1        Windows uninstaller (both shortcuts, stops the tray)
   requirements.txt     Python dependencies
 ```
 

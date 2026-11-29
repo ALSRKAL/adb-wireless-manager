@@ -1,9 +1,19 @@
 name: Release
 
-# Only tag pushes build a release. `git tag -a vX.Y.Z && git push origin vX.Y.Z`
+# A tag push is the only thing that publishes a release:
+#   git tag -a vX.Y.Z && git push origin vX.Y.Z
+# workflow_dispatch is a dry run: it builds all three binaries and keeps
+# them as workflow artifacts, so an action-version bump that only runs on
+# tags can be validated before it ships.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build all binaries as artifacts only (never publish)'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -17,7 +27,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Tag matches the version; extract release notes
+        if: github.event_name == 'push'
         run: python3 tests/check_release.py "$GITHUB_REF_NAME" > release_notes.md
+      - name: Dry run - placeholder release notes
+        if: github.event_name != 'push'
+        run: echo 'Dry run - no release is published.' > release_notes.md
       - uses: actions/upload-artifact@v4
         with:
           name: release-notes
@@ -73,10 +87,21 @@ jobs:
           f="dist/${{ matrix.name }}${{ matrix.ext }}"
           test -s "$f" || { echo "::error::$f is missing or empty"; exit 1; }
           ls -l "$f"
+      # A dry run keeps every binary downloadable from the run, so the
+      # reviewer can install and inspect it without any release existing.
+      - name: Upload dry-run binaries
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run-${{ matrix.name }}
+          path: dist/${{ matrix.name }}${{ matrix.ext }}
+          if-no-files-found: error
       - uses: actions/download-artifact@v4
+        if: github.event_name == 'push'
         with:
           name: release-notes
       - name: Attach to release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/${{ matrix.name }}${{ matrix.ext }}

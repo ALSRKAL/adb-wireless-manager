@@ -3,6 +3,7 @@
 
 Repo: https://github.com/ALSRKAL/adb-wireless-manager
 """
+import io
 import json
 import os
 import re
@@ -15,18 +16,22 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 from datetime import datetime
 
 from PyQt5.QtCore import QRect, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QPainter, QPen, QPixmap
+from PyQt5.QtGui import (QColor, QCursor, QFont, QIcon, QIntValidator,
+                         QPainter, QPen, QPixmap)
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QFileDialog, QFormLayout, QHBoxLayout,
                              QInputDialog, QLabel, QLineEdit,
                              QMenu, QMessageBox, QProgressBar, QPushButton,
-                             QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
+                             QSpinBox, QSystemTrayIcon, QTabWidget,
+                             QVBoxLayout, QWidget)
 
-__version__ = "15.2.0"
+__version__ = "15.3.0"
+APP_NAME = "ADB Wireless Manager"
 REPO = "ALSRKAL/adb-wireless-manager"
 REPO_URL = f"https://github.com/{REPO}"
 
@@ -163,6 +168,19 @@ def tr(ar, en):
     return en if S.get("lang") == "en" else ar
 
 
+def apply_layout_direction():
+    """Arabic is a right-to-left language: mirror every dialog and menu.
+
+    Qt inherits the application direction when a widget is created, and
+    updates the existing ones when it changes, so this is called once at
+    startup and again whenever the language setting changes.
+    """
+    app = QApplication.instance()
+    if app is not None:
+        app.setLayoutDirection(
+            Qt.RightToLeft if S.get("lang") == "ar" else Qt.LeftToRight)
+
+
 # ---------------------------------------------------------------------------
 # Device identity - one normalisation rule for the whole app.
 # A phone answers to several names at once (USB serial, cached ip:5555, a
@@ -205,7 +223,7 @@ def notify(title, body=""):
     if not IS_WINDOWS and not IS_MACOS and shutil.which("notify-send"):
         try:
             subprocess.Popen(
-                ["notify-send", "-a", "ADB Wireless", "-i", "phone", title, body],
+                ["notify-send", "-a", APP_NAME, "-i", "phone", title, body],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             return
@@ -329,10 +347,6 @@ def suspended_serials():
     return out
 
 
-def is_suspended(serial):
-    return serial.upper() in {s.upper() for s in suspended_serials()}
-
-
 def suspend_add(serial):
     if not serial:
         return
@@ -391,10 +405,6 @@ def mdns_entries():
     return entries
 
 
-def mdns_targets():
-    return [t for _, t in mdns_entries()]
-
-
 def mdns_pairing_targets():
     out = sh(["adb", "mdns", "services"], 10)
     tg = []
@@ -429,13 +439,23 @@ def find_pairing_service(out, name):
     return None
 
 
-def find_connect_service(out):
+def find_connect_service_for_host(out, host):
+    """The connect advert published by the phone at `host`, or None.
+
+    mDNS lists every paired phone on the network. Picking the first
+    `_adb-tls-connect` row connects whichever phone advertised first - the
+    bug that paired one phone and connected another. The pairing window
+    already told us the host, so only that host's advert is ours.
+    """
+    host = (host or "").strip()
+    if not host:
+        return None
     for line in out.splitlines():
         if "_adb-tls-connect" not in line:
             continue
-        m = re.search(r"(\S+:\d+)\s*$", line.strip())
-        if m:
-            return m.group(1)
+        m = re.search(r"(\S+):(\d+)\s*$", line.strip())
+        if m and m.group(1) == host:
+            return f"{m.group(1)}:{m.group(2)}"
     return None
 
 
@@ -480,35 +500,34 @@ def save_cache_entry(serial, target, label):
         return False
 
 
-def make_qr_pixmap(text, box_pixels=4):
-    """Returns QPixmap or None when qrcode lib is unavailable."""
+def make_qr_pixmap(text, target_px=280, border=4):
+    """Crisp QR as a QPixmap, or None when the qrcode lib is unavailable.
+
+    Phone cameras fail on blurred modules, so the image is generated in
+    memory (no temp PNG) and every module lands on an integer pixel grid:
+    the matrix is loaded at one pixel per module, then scaled by a whole
+    factor with FastTransformation (nearest neighbour). The quiet zone is
+    the QR spec minimum of four modules.
+    """
     try:
         import qrcode
     except ImportError:
         return None
-    qr = qrcode.QRCode(border=2, box_size=box_pixels)
+    qr = qrcode.QRCode(border=border, box_size=1)
     qr.add_data(text)
     qr.make(fit=True)
-    from qrcode.image.pil import PilImage  # noqa: F401
-    img = qr.make_image(fill_color="black", back_color="white")
-    import tempfile as _tf
-    tmp = os.path.join(_tf.gettempdir(), f"awm_qr_{int(time.time()*1000)}.png")
-    img.save(tmp)
-    pm = QPixmap(tmp)
+    buf = io.BytesIO()
     try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    return pm if not pm.isNull() else None
-
-
-def save_qr_png(text, path):
-    try:
-        import qrcode
-    except ImportError:
-        return False
-    qrcode.make(text, box_size=6).save(path)
-    return True
+        qr.make_image(fill_color="black", back_color="white").save(buf, "PNG")
+    except Exception:
+        return None
+    pm = QPixmap()
+    if not pm.loadFromData(buf.getvalue(), "PNG"):
+        return None
+    n = max(1, pm.width())
+    scale = max(1, int(target_px) // n)
+    side = n * scale
+    return pm.scaled(side, side, Qt.KeepAspectRatio, Qt.FastTransformation)
 
 
 def get_wireless_debugging_enabled(serial):
@@ -745,6 +764,15 @@ def friendly_connect_error(output):
     line = next((l.strip() for l in (output or "").splitlines() if l.strip()),
                 "")
     return line or tr("سبب غير معروف", "unknown reason")
+
+
+def friendly_pair_error(output):
+    """One-line reason from `adb pair` output (never empty)."""
+    for line in (output or "").splitlines():
+        line = line.strip()
+        if line and "success" not in line.lower():
+            return line
+    return tr("سبب غير معروف", "unknown reason")
 
 
 def target_state(target, devices=None):
@@ -2229,37 +2257,6 @@ def system_is_dark():
 _icon_cache = {}
 
 
-def make_icon(color, label="", outline=None):
-    key = (color, label, outline)
-    if key in _icon_cache:
-        return _icon_cache[key]
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor(color))
-    p.setPen(Qt.NoPen)
-    p.drawEllipse(6, 6, 52, 52)
-    o = outline if outline is not None else ("#ffffff" if system_is_dark()
-                                             else "#2c3e50")
-    pen = QPen(QColor(o))
-    pen.setWidth(2)
-    p.setPen(pen)
-    p.setBrush(Qt.NoBrush)
-    p.drawEllipse(7, 7, 50, 50)
-    if label:
-        f = QFont()
-        f.setBold(True)
-        f.setPixelSize(30 if len(label) <= 2 else 22)
-        p.setFont(f)
-        p.setPen(QPen(QColor("white")))
-        p.drawText(QRect(0, 0, 64, 64), Qt.AlignCenter, str(label))
-    p.end()
-    icon = QIcon(pm)
-    _icon_cache[key] = icon
-    return icon
-
-
 # --- Look: status icon, menu icons, status dots -----------------------------
 # The panel icon is a phone outline in the panel's own contrast colour with a
 # status badge in the corner: green with the number of connected phones,
@@ -2375,6 +2372,7 @@ MENU_ICONS = {
     "check_updates": ("software-update-available", "view-refresh"),
     "update_now": ("software-update-urgent", "software-update-available"),
     "whats_new": ("help-about", "dialog-information"),
+    "about": ("help-about", "dialog-information"),
     "quit": ("application-exit", "system-shutdown"),
 }
 
@@ -2592,88 +2590,38 @@ def collect_state():
 
 
 class SettingsDialog(QDialog):
+    """Every user-facing setting, grouped, validated and round-tripped.
+
+    `self.fields` maps a settings key to its widget. That is what the tests
+    iterate over, so a new key cannot silently stay out of the dialog.
+    """
+
+    watch_restarted = pyqtSignal(bool)
+    # keys that exist in settings.json but are machine state, not preferences
+    INTERNAL_KEYS = frozenset({"dropzone_geometry", "aliases"})
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(tr("الإعدادات - ADB Wireless",
                                "Settings - ADB Wireless"))
-        self.setMinimumWidth(420)
-        form = QFormLayout(self)
+        self.setMinimumWidth(480)
+        self.fields = {}
+        self._initial_watch = int(S.get("watch_interval_sec"))
+        lay = QVBoxLayout(self)
+        tabs = QTabWidget()
+        tabs.addTab(self._general_tab(), tr("عام", "General"))
+        tabs.addTab(self._connection_tab(), tr("الاتصال", "Connection"))
+        tabs.addTab(self._mirror_tab(), tr("الشاشة و DeX", "Mirror and DeX"))
+        if sys.platform.startswith("linux"):
+            tabs.addTab(self._capture_tab(), tr("التقاط HDMI", "HDMI capture"))
+        lay.addWidget(tabs)
 
-        self.lang = QComboBox()
-        self.lang.addItem("العربية", "ar")
-        self.lang.addItem("English", "en")
-        self.lang.setCurrentIndex(0 if S.get("lang") != "en" else 1)
-        form.addRow(tr("اللغة", "Language"), self.lang)
-
-        self.poll = QSpinBox()
-        self.poll.setRange(3, 120)
-        self.poll.setValue(int(S.get("poll_interval_sec")))
-        form.addRow(tr("فحص كل (ثانية)", "Poll every (sec)"), self.poll)
-
-        self.watch = QSpinBox()
-        self.watch.setRange(5, 600)
-        self.watch.setValue(int(S.get("watch_interval_sec")))
-        form.addRow(tr("مراقبة الخدمة كل (ثانية)", "Watch interval (sec)"),
-                     self.watch)
-
-        self.port = QSpinBox()
-        self.port.setRange(1024, 65535)
-        self.port.setValue(int(S.get("start_port")))
-        form.addRow(tr("منفذ البداية", "Start port"), self.port)
-
-        self.retries = QSpinBox()
-        self.retries.setRange(1, 10)
-        self.retries.setValue(int(S.get("max_retries")))
-        form.addRow(tr("المحاولات", "Retries"), self.retries)
-
-        self.auto_scrcpy = QCheckBox(tr("تشغيل الشاشة تلقائيًا عند الاتصال",
-                                        "Auto-launch scrcpy on connect"))
-        self.auto_scrcpy.setChecked(bool(S.get("auto_scrcpy")))
-        form.addRow("", self.auto_scrcpy)
-
-        self.low_latency = QCheckBox(
-            tr("وضع اللعب: أقل تأخير ممكن للشاشة (60 إطارًا)",
-               "Gaming: lowest mirror latency (60 fps)"))
-        self.low_latency.setChecked(bool(S.get("low_latency")))
-        form.addRow("", self.low_latency)
-
-        self.hid_mode = QCheckBox(
-            tr("الكيبورد كجهاز حقيقي في الهاتف (UHID)",
-               "Keyboard as a real device on the phone (UHID)"))
-        self.hid_mode.setChecked(bool(S.get("hid_mode")))
-        self.hid_mode.setToolTip(tr(
-            "يحاكي كيبورد USB حقيقيًا، تمامًا كتوصيله بكيبل OTG،\n"
-            "ويرسل المفاتيح حين تكون نافذة العرض هي النشطة.\n"
-            "الماوس يبقى على سلوك scrcpy الافتراضي: مؤشر حر على الكمبيوتر\n"
-            "لا يُلتقط أبدًا، والنقر والسحب داخل نافذة العرض\n"
-            "يعملان كلمس على الهاتف.\n"
-            "لماوس حقيقي في الهاتف استخدم «إدخال فقط».\n"
-            "يتطلب scrcpy 2.4 أو أحدث، ويسري على العرض الجديد.",
-            "Simulates a real USB keyboard, exactly like plugging it in "
-            "with an OTG cable; keys go to the phone while the mirror "
-            "window is focused.\nThe mouse keeps scrcpy's default: free "
-            "pointer on the computer, never captured, and clicks/drags "
-            "inside the mirror window work like touches on the phone.\n"
-            "For a real mouse on the phone use Input only.\n"
-            "Needs scrcpy 2.4+. Applies to the next mirror launch."))
-        form.addRow("", self.hid_mode)
-
-        self.scrcpy_args = QLineEdit(str(S.get("scrcpy_args") or ""))
-        self.scrcpy_args.setPlaceholderText(
-            tr("--video-bit-rate 16M --max-size 1280 (يتقدم على الوضع التلقائي)",
-               "--video-bit-rate 16M --max-size 1280 (wins over the profile)"))
-        form.addRow(tr("خيارات scrcpy", "scrcpy args"), self.scrcpy_args)
-
-        self.updates = QCheckBox(tr("فحص وجود تحديثات للمشروع",
-                                    "Check for project updates"))
-        self.updates.setChecked(bool(S.get("check_updates")))
-        form.addRow("", self.updates)
-
-        self.dropzone = QCheckBox(
-            tr("إظهار منطقة إفلات APK عند البدء",
-               "Show APK drop-zone on startup"))
-        self.dropzone.setChecked(bool(S.get("show_dropzone")))
-        form.addRow("", self.dropzone)
+        self.error = QLabel("")
+        self.error.setWordWrap(True)
+        self.error.setStyleSheet("color:#e74c3c")
+        lay.addWidget(self.error)
+        # show a bad (or empty) value immediately, not only on Save
+        self._validate_live()
 
         row = QHBoxLayout()
         ok = QPushButton(tr("حفظ", "Save"))
@@ -2683,41 +2631,403 @@ class SettingsDialog(QDialog):
         row.addStretch(1)
         row.addWidget(ok)
         row.addWidget(cancel)
-        form.addRow(row)
+        lay.addLayout(row)
+        self.watch_restarted.connect(self._on_watch_restarted)
+
+    # --- widget builders (one entry in self.fields per setting) ----------
+    def _check(self, form, key, label, tip=""):
+        w = QCheckBox(label)
+        w.setChecked(bool(S.get(key)))
+        if tip:
+            w.setToolTip(tip)
+        self.fields[key] = w
+        form.addRow("", w)
+        return w
+
+    def _spin(self, form, key, lo, hi, label):
+        w = QSpinBox()
+        w.setRange(lo, hi)
+        w.setValue(int(S.get(key)))
+        self.fields[key] = w
+        form.addRow(label, w)
+        return w
+
+    def _combo(self, form, key, label, options, current=None):
+        w = QComboBox()
+        for text, data in options:
+            w.addItem(text, data)
+        want = S.get(key) if current is None else current
+        idx = w.findData(want)
+        w.setCurrentIndex(idx if idx >= 0 else 0)
+        self.fields[key] = w
+        form.addRow(label, w)
+        return w
+
+    def _line(self, form, key, label, placeholder=""):
+        w = QLineEdit(str(S.get(key) or ""))
+        if placeholder:
+            w.setPlaceholderText(placeholder)
+        self.fields[key] = w
+        form.addRow(label, w)
+        return w
+
+    # --- tabs -------------------------------------------------------------
+    def _general_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self._combo(form, "lang", tr("اللغة", "Language"),
+                    [("العربية", "ar"), ("English", "en")])
+        self._check(form, "check_updates",
+                    tr("فحص وجود تحديثات للمشروع",
+                       "Check for project updates"))
+        self._check(form, "show_dropzone",
+                    tr("إظهار منطقة إفلات APK عند البدء",
+                       "Show APK drop-zone on startup"))
+        return page
+
+    def _connection_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self._check(form, "auto_reconnect",
+                    tr("إعادة الاتصال تلقائيًا عند الانقطاع",
+                       "Reconnect automatically when a link drops"))
+        self._combo(form, "transport", tr("نوع النقل للشاشة",
+                                          "Video transport"),
+                    [(tr("تلقائي (USB أولًا)", "Auto (USB first)"), "auto"),
+                     ("USB", "usb"), (tr("لاسلكي", "Wi-Fi"), "wifi")])
+        self._check(form, "failover",
+                    tr("التحويل إلى واي فاي عند نزع الكابل",
+                       "Fail over to Wi-Fi when the cable is unplugged"))
+        self._spin(form, "poll_interval_sec", 3, 120,
+                   tr("فحص الأجهزة كل (ثانية)", "Poll devices every (sec)"))
+        self._spin(form, "watch_interval_sec", 5, 600,
+                   tr("مراقبة خدمة adbwatch كل (ثانية)",
+                      "Watch service interval (sec)"))
+        self._spin(form, "start_port", 1024, 65535,
+                   tr("منفذ البداية", "Start port"))
+        self._spin(form, "max_retries", 1, 10,
+                   tr("محاولات الاتصال", "Connect retries"))
+        self._spin(form, "connect_timeout_sec", 4, 120,
+                   tr("مهلة الاتصال (ثانية)", "Connect timeout (sec)"))
+
+        self.restart_note = QLabel(
+            tr("تغيير فاصل المراقبة يسري بعد إعادة تشغيل خدمة adbwatch.",
+               "A new watch interval applies after the adbwatch service "
+               "restarts."))
+        self.restart_note.setWordWrap(True)
+        self.restart_watch_btn = QPushButton(
+            tr("إعادة تشغيل خدمة المراقبة الآن",
+               "Restart the watch service now"))
+        self.restart_watch_btn.clicked.connect(self.restart_watch_service)
+        self.restart_note.hide()
+        self.restart_watch_btn.hide()
+        form.addRow(self.restart_note)
+        form.addRow(self.restart_watch_btn)
+        self.fields["watch_interval_sec"].valueChanged.connect(
+            self._watch_changed)
+        return page
+
+    def _mirror_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self._check(form, "auto_scrcpy",
+                    tr("تشغيل الشاشة تلقائيًا عند الاتصال",
+                       "Auto-launch scrcpy on connect"))
+        self._check(form, "low_latency",
+                    tr("وضع اللعب: أقل تأخير ممكن للشاشة (60 إطارًا)",
+                       "Gaming: lowest mirror latency (60 fps)"))
+        self._check(
+            form, "hid_mode",
+            tr("الكيبورد كجهاز حقيقي في الهاتف (UHID)",
+               "Keyboard as a real device on the phone (UHID)"),
+            tr("يحاكي كيبورد USB حقيقيًا، تمامًا كتوصيله بكيبل OTG،\n"
+               "ويرسل المفاتيح حين تكون نافذة العرض هي النشطة.\n"
+               "الماوس يبقى على سلوك scrcpy الافتراضي: مؤشر حر على الكمبيوتر\n"
+               "لا يُلتقط أبدًا، والنقر والسحب داخل نافذة العرض\n"
+               "يعملان كلمس على الهاتف.\n"
+               "لماوس حقيقي في الهاتف استخدم «إدخال فقط».\n"
+               "يتطلب scrcpy 2.4 أو أحدث، ويسري على العرض الجديد.",
+               "Simulates a real USB keyboard, exactly like plugging it in "
+               "with an OTG cable; keys go to the phone while the mirror "
+               "window is focused.\nThe mouse keeps scrcpy's default: free "
+               "pointer on the computer, never captured, and clicks/drags "
+               "inside the mirror window work like touches on the phone.\n"
+               "For a real mouse on the phone use Input only.\n"
+               "Needs scrcpy 2.4+. Applies to the next mirror launch."))
+        self._check(form, "dex_profile",
+                    tr("ملف DeX: نقر يمين وتمرير التطبيقات",
+                       "DeX profile: right click and app hand-back"))
+        self._line(form, "desktop_size",
+                   tr("مقاس الشاشة الافتراضية", "Virtual display size"),
+                   "1920x1080")
+        self._spin(form, "desktop_dpi", 72, 640,
+                   tr("كثافة الشاشة الافتراضية (DPI)",
+                      "Virtual display density (DPI)"))
+        self._line(
+            form, "scrcpy_args", tr("خيارات scrcpy", "scrcpy args"),
+            tr("--video-bit-rate 16M --max-size 1280 (يتقدم على الوضع التلقائي)",
+               "--video-bit-rate 16M --max-size 1280 (wins over the profile)"))
+        self.conflict_note = QLabel("")
+        self.conflict_note.setWordWrap(True)
+        self.conflict_note.setStyleSheet("color:#e67e22")
+        form.addRow(self.conflict_note)
+        self.fields["scrcpy_args"].textChanged.connect(self._args_changed)
+        self._args_changed(self.fields["scrcpy_args"].text())
+        self.fields["desktop_size"].textChanged.connect(
+            lambda _=None: self._validate_live())
+        self.fields["desktop_dpi"].valueChanged.connect(
+            lambda _=None: self._validate_live())
+        return page
+
+    def _capture_tab(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        options = [(tr("تلقائي", "Automatic"), "auto")]
+        for dev, name, _index in capture_devices():
+            options.append((f"{name} ({dev})", dev))
+        current = S.get("capture_device") or "auto"
+        if all(data != current for _, data in options):
+            options.append((f"{current} ({tr('غير موجود', 'missing')})",
+                            current))
+        self._combo(form, "capture_device",
+                    tr("بطاقة الالتقاط", "Capture card"), options)
+        self._line(form, "capture_size", tr("مقاس الالتقاط", "Capture size"),
+                   "1920x1080")
+        self._spin(form, "capture_fps", 1, 240,
+                   tr("معدل الإطارات", "Frame rate"))
+        return page
+
+    # --- live feedback and save ------------------------------------------
+    def _watch_changed(self, _value=None):
+        changed = int(self.fields["watch_interval_sec"].value()) \
+            != self._initial_watch
+        show = changed and sys.platform.startswith("linux") \
+            and bool(shutil.which("systemctl"))
+        self.restart_note.setVisible(show)
+        self.restart_watch_btn.setVisible(show)
+
+    def _args_changed(self, text):
+        bad = desktop_conflict(text)
+        if bad:
+            self.conflict_note.setText(
+                tr(f"الخيار {bad} لا يتوافق مع الشاشة الافتراضية - ستُرفض "
+                   f"الشاشة الافتراضية.",
+                   f"{bad} cannot be combined with a virtual display - "
+                   f"the desktop mode will refuse to start."))
+        else:
+            self.conflict_note.setText("")
+
+    def _validate_live(self):
+        size = self.fields["desktop_size"].text().strip()
+        dpi = self.fields["desktop_dpi"].value()
+        if display_spec(size, dpi) is None:
+            self.error.setText(
+                tr("مقاس الشاشة الافتراضية غير صالح: استخدم مثل 1920x1080 "
+                   "وكثافة بين 72 و640.",
+                   "Invalid virtual display size: use e.g. 1920x1080 and a "
+                   "density between 72 and 640."))
+        else:
+            self.error.setText("")
+
+    def _valid(self):
+        size = self.fields["desktop_size"].text().strip()
+        dpi = self.fields["desktop_dpi"].value()
+        if display_spec(size, dpi) is None:
+            self.error.setText(
+                tr("مقاس الشاشة الافتراضية غير صالح: استخدم مثل 1920x1080 "
+                   "وكثافة بين 72 و640.",
+                   "Invalid virtual display size: use e.g. 1920x1080 and a "
+                   "density between 72 and 640."))
+            return False
+        if "capture_size" in self.fields:
+            cap = self.fields["capture_size"].text().strip()
+            if not re.fullmatch(r"\d{3,5}x\d{3,5}", cap):
+                self.error.setText(
+                    tr("مقاس الالتقاط غير صالح: استخدم مثل 1920x1080.",
+                       "Invalid capture size: use e.g. 1920x1080."))
+                return False
+        self.error.setText("")
+        return True
+
+    def _apply_fields(self):
+        """Write every widget into S; returns True when the language changed."""
+        lang_before = S.get("lang")
+        for key, w in self.fields.items():
+            if isinstance(w, QCheckBox):
+                value = w.isChecked()
+            elif isinstance(w, QSpinBox):
+                value = w.value()
+            elif isinstance(w, QComboBox):
+                value = w.currentData()
+            else:
+                value = w.text().strip()
+            S.set(key, value)
+        S.save()
+        return S.get("lang") != lang_before
 
     def save(self):
-        lang_before = S.get("lang")
-        S.set("lang", self.lang.currentData())
-        S.set("poll_interval_sec", self.poll.value())
-        S.set("watch_interval_sec", self.watch.value())
-        S.set("start_port", self.port.value())
-        S.set("max_retries", self.retries.value())
-        S.set("auto_scrcpy", self.auto_scrcpy.isChecked())
-        S.set("low_latency", self.low_latency.isChecked())
-        S.set("hid_mode", self.hid_mode.isChecked())
-        S.set("scrcpy_args", self.scrcpy_args.text().strip())
-        S.set("check_updates", self.updates.isChecked())
-        S.set("show_dropzone", self.dropzone.isChecked())
-        S.save()
+        if not self._valid():
+            return
+        lang_changed = self._apply_fields()
+        self._initial_watch = int(S.get("watch_interval_sec"))
         if _tray_ref is not None:
-            _tray_ref.apply_settings(lang_changed=S.get("lang") != lang_before)
+            _tray_ref.apply_settings(lang_changed=lang_changed)
         self.accept()
+
+    def restart_watch_service(self):
+        """Save first, then restart in a worker; the dialog stays usable."""
+        if not self._valid():
+            return
+        lang_changed = self._apply_fields()
+        if _tray_ref is not None:
+            _tray_ref.apply_settings(lang_changed=lang_changed)
+        self._initial_watch = int(S.get("watch_interval_sec"))
+        self.restart_watch_btn.setEnabled(False)
+        self.restart_note.setText(tr("جارٍ إعادة تشغيل خدمة المراقبة...",
+                                     "Restarting the watch service..."))
+
+        def job():
+            try:
+                r = subprocess.run(
+                    ["systemctl", "--user", "restart", "adbwatch"],
+                    capture_output=True, text=True, timeout=20)
+                ok = r.returncode == 0
+            except Exception:
+                ok = False
+            self.watch_restarted.emit(ok)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _on_watch_restarted(self, ok):
+        self.restart_watch_btn.setEnabled(True)
+        if ok:
+            self.restart_watch_btn.hide()
+        self.restart_note.setText(
+            tr("أُعيد تشغيل خدمة المراقبة وسري الفاصل الجديد.",
+               "The watch service restarted and the new interval is live.")
+            if ok else
+            tr("تعذر إعادة تشغيل خدمة المراقبة - راجع السجل.",
+               "Could not restart the watch service - see the log."))
+
+
+class AboutDialog(QDialog):
+    """Version, install kind, tool versions and the project links."""
+
+    versions_ready = pyqtSignal(object)
+
+    def __init__(self, versions=None):
+        super().__init__()
+        self.setWindowTitle(tr("حول ADB Wireless Manager",
+                               "About ADB Wireless Manager"))
+        self.setMinimumWidth(470)
+        lay = QVBoxLayout(self)
+        title = QLabel(f"<h3>{APP_NAME}</h3>")
+        title.setTextFormat(Qt.RichText)
+        lay.addWidget(title)
+        summary = QLabel(
+            f"{tr('النسخة', 'Version')}: v{__version__}<br>"
+            f"{tr('طريقة التثبيت', 'Install kind')}: {install_kind()}<br>"
+            f"{tr('المسار', 'Path')}: {APP_ROOT}")
+        summary.setTextFormat(Qt.RichText)
+        summary.setWordWrap(True)
+        summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.summary_label = summary
+        lay.addWidget(summary)
+        self.versions = QLabel(tr("جارٍ قراءة إصدارات الأدوات...",
+                                  "Reading tool versions..."))
+        self.versions.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.versions)
+        links = QLabel(
+            f'<a href="{REPO_URL}/releases">{tr("الإصدارات", "Releases")}</a>'
+            f' &nbsp; <a href="{REPO_URL}/blob/main/CHANGELOG.md">'
+            f'{tr("سجل التغييرات", "Changelog")}</a>'
+            f' &nbsp; <a href="{REPO_URL}/issues">'
+            f'{tr("المشكلات", "Issues")}</a>')
+        links.setTextFormat(Qt.RichText)
+        links.setOpenExternalLinks(True)
+        lay.addWidget(links)
+        row = QHBoxLayout()
+        self.update_btn = QPushButton(tr("التحقق من التحديثات",
+                                         "Check for updates"))
+        self.update_btn.clicked.connect(self.check_updates)
+        close = QPushButton(tr("إغلاق", "Close"))
+        close.clicked.connect(self.accept)
+        row.addWidget(self.update_btn)
+        row.addStretch(1)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self.versions_ready.connect(self.set_versions)
+        if versions is not None:
+            self.set_versions(versions)
+        else:
+            from PyQt5.QtCore import QTimer
+            QTimer.singleShot(0, self._load_versions)
+
+    def _load_versions(self):
+        def work():
+            lines = []
+            for label, argv in (("adb", ["adb", "version"]),
+                                ("scrcpy", ["scrcpy", "--version"]),
+                                ("ffplay", ["ffplay", "-version"])):
+                out = sh(argv, 6)
+                first = next((ln.strip() for ln in out.splitlines()
+                              if ln.strip()), "")
+                lines.append(f"{label}: "
+                             f"{first or tr('غير مثبت', 'not installed')}")
+            self.versions_ready.emit(lines)
+        threading.Thread(target=work, daemon=True).start()
+
+    def set_versions(self, lines):
+        self.versions.setText("<br>".join(lines))
+
+    def check_updates(self):
+        if _tray_ref is not None:
+            _tray_ref.check_updates(manual=True)
+        else:
+            open_url(f"{REPO_URL}/releases")
 
 
 class PairDialog(QDialog):
-    scan_done = pyqtSignal()
+    """Pair a phone by scanning a QR, or by typing the phone's code.
+
+    Every network call runs in a worker and lands here through a signal:
+    the dialog never freezes, and it connects the phone it paired - not the
+    first phone mDNS happens to advertise.
+    """
+
+    scan_done = pyqtSignal()               # paired + connected -> accept
+    scan_status_ready = pyqtSignal(str)    # worker -> scan status label
+    pair_status_ready = pyqtSignal(str)    # worker -> code status label
+    scan_finished = pyqtSignal(bool)       # worker -> retry / close
+    readiness_ready = pyqtSignal(object)   # worker -> readiness checklist
+    pair_result = pyqtSignal(bool, str)    # worker -> final result
+    scan_targets_ready = pyqtSignal(object)  # worker -> mDNS find result
+
+    SCAN_SECONDS = 180
+    CONNECT_WAIT_SECONDS = 30
+    PAIR_CLOSE_MS = 1500      # let the result be read, then close like scan
 
     def __init__(self, start_tab="code"):
         super().__init__()
         self._stop_scan = False
+        self._scan_started = False
+        self._scan_auto_started = False
+        self._scan_deadline = 0.0
+        self._readiness_busy = False
+        self._pair_busy = False
         self.scan_done.connect(self.accept)
+        self.scan_status_ready.connect(self._set_scan_status_text)
+        self.pair_status_ready.connect(self._set_pair_status_text)
+        self.readiness_ready.connect(self._on_readiness)
+        self.pair_result.connect(self._on_pair_result)
+        self.scan_finished.connect(self._on_scan_finished)
+        self.scan_targets_ready.connect(self._on_scan_targets)
         self.setWindowTitle(tr("اقتران لاسلكي (أندرويد 11+)",
                                "Wireless pairing (Android 11+)"))
         self.setMinimumWidth(470)
-        self.resize(500, 660)
+        self.resize(520, 690)
         lay = QVBoxLayout(self)
 
-        self.readiness = QLabel()
+        self.readiness = QLabel(tr("جارٍ فحص الجهاز...", "Checking the device..."))
         self.readiness.setWordWrap(True)
         self.readiness.setTextFormat(Qt.RichText)
         lay.addWidget(self.readiness)
@@ -2727,45 +3037,49 @@ class PairDialog(QDialog):
         row_r.addStretch(1)
         row_r.addWidget(btn_refresh)
         lay.addLayout(row_r)
-        self.refresh_readiness()
 
-        from PyQt5.QtWidgets import QTabWidget
         tabs = QTabWidget()
 
-        scan_w = QWidget()
-        sl = QVBoxLayout(scan_w)
+        # --- Scan QR (first: it is the one-step path) ---
+        self._scan_tab = QWidget()
+        sl = QVBoxLayout(self._scan_tab)
+        steps = QLabel(tr(
+            "1. على الهاتف: خيارات المطوّر > التصحيح اللاسلكي > "
+            "«إقران الجهاز برمز QR»\n"
+            "2. امسح هذا الرمز بكاميرا الهاتف\n"
+            "3. انتظر حتى يكتمل الاقتران والاتصال",
+            "1. On the phone: Developer options > Wireless debugging > "
+            "'Pair device with QR code'\n"
+            "2. Scan this code with the phone\n"
+            "3. Wait for pairing and connecting to finish"))
+        steps.setWordWrap(True)
+        sl.addWidget(steps)
         self.scan_qr_img = QLabel()
         self.scan_qr_img.setAlignment(Qt.AlignCenter)
+        self.scan_qr_img.setMinimumHeight(290)
         sl.addWidget(self.scan_qr_img)
-        self._scan_name, self._scan_pwd = gen_pair_creds()
-        self.scan_uri = build_pairing_uri(self._scan_name, self._scan_pwd)
-        qrpm = make_qr_pixmap(self.scan_uri, box_pixels=4)
-        if qrpm is not None:
-            self.scan_qr_img.setPixmap(qrpm.scaled(
-                240, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        else:
-            self.scan_qr_img.setText(
-                tr("مكتبة qrcode غير مثبتة:\npip install qrcode[pil]",
-                   "qrcode lib missing:\npip install qrcode[pil]"))
-        hint2 = QLabel(tr(
-            f"{tr('اسم الخدمة', 'Service')}: {self._scan_name}    "
-            f"{tr('الرمز', 'Code')}: {self._scan_pwd}\n"
-            "على الهاتف: خيارات المطوّر > تصحيح لاسلكي > "
-            "'إقران الجهاز برمز QR' ثم امسح هذا الرمز.",
-            "On phone: Developer options > Wireless debugging > "
-            "'Pair device with QR code' then scan this."))
-        hint2.setWordWrap(True)
-        sl.addWidget(hint2)
+        self.scan_creds = QLabel()
+        self.scan_creds.setWordWrap(True)
+        sl.addWidget(self.scan_creds)
         self.scan_status = QLabel(tr("بانتظار مسح الهاتف للرمز...",
                                      "Waiting for the phone to scan..."))
         self.scan_status.setWordWrap(True)
         sl.addWidget(self.scan_status)
-        tabs.addTab(scan_w, tr("مسح تلقائي", "Auto-scan"))
+        self.countdown = QLabel("")
+        sl.addWidget(self.countdown)
+        self.retry_btn = QPushButton(tr("إعادة المحاولة", "Try again"))
+        self.retry_btn.clicked.connect(self.retry_scan)
+        self.retry_btn.hide()
+        sl.addWidget(self.retry_btn)
+        sl.addStretch(1)
+        tabs.addTab(self._scan_tab, tr("مسح QR", "Scan QR"))
 
+        # --- Pairing code (second) ---
         code_w = QWidget()
         cl = QVBoxLayout(code_w)
         hint = QLabel(tr(
-            "على الهاتف: خيارات المطوّر > تصحيح لاسلكي > الإقران برمز.\n"
+            "على الهاتف: خيارات المطوّر > التصحيح اللاسلكي > "
+            "«الإقران برمز».\n"
             "أدخل عنوان الاقتران والرمز الظاهر على شاشة الهاتف.",
             "On phone: Developer options > Wireless debugging > Pair with "
             "code.\nEnter the pairing address and code shown on the phone."))
@@ -2775,200 +3089,265 @@ class PairDialog(QDialog):
         self.addr = QLineEdit()
         self.addr.setPlaceholderText(tr("العنوان مثل 192.168.1.5:37843",
                                         "Address e.g. 192.168.1.5:37843"))
-        btn_scan = QPushButton(tr("بحث", "Scan"))
-        btn_scan.clicked.connect(self.scan)
+        self.find_btn = QPushButton(tr("بحث", "Find"))
+        self.find_btn.clicked.connect(self.scan)
         row1.addWidget(self.addr, 1)
-        row1.addWidget(btn_scan)
+        row1.addWidget(self.find_btn)
         cl.addLayout(row1)
         row2 = QHBoxLayout()
         self.code = QLineEdit()
         self.code.setPlaceholderText(tr("رمز من 6 أرقام", "6-digit code"))
+        self.code.setMaxLength(6)
+        self.code.setValidator(QIntValidator(0, 999999, self))
         row2.addWidget(self.code, 1)
         cl.addLayout(row2)
-        go = QPushButton(tr("اقتران واتصال", "Pair && Connect"))
-        go.clicked.connect(self.pair)
-        cancel = QPushButton(tr("إلغاء", "Cancel"))
-        cancel.clicked.connect(self.reject)
+        self.pair_btn = QPushButton(tr("اقتران واتصال", "Pair and connect"))
+        self.pair_btn.clicked.connect(self.pair)
+        self.close_btn = QPushButton(tr("إغلاق", "Close"))
+        self.close_btn.clicked.connect(self.reject)
         rowb = QHBoxLayout()
         rowb.addStretch(1)
-        rowb.addWidget(go)
-        rowb.addWidget(cancel)
+        rowb.addWidget(self.pair_btn)
+        rowb.addWidget(self.close_btn)
         cl.addLayout(rowb)
-        tabs.addTab(code_w, tr("برمز", "Code"))
-
-        qr_w = QWidget()
-        ql = QVBoxLayout(qr_w)
-        qhint = QLabel(tr(
-            "يولّد رمز QR يحمل بيانات الاقتران (اسم الخدمة + الرمز) - "
-            "احفظه أو امسحه بجهاز آخر لنقل الإعداد بسرعة.\n"
-            "ملاحظة: مسح الهاتف لـ QR من الشاشة يتطلب Wi-Fi Aware "
-            "وغير مدعوم عبر adb.",
-            "Generates a QR carrying the pairing payload (service name + "
-            "code) - save it or scan with another device to transfer the "
-            "setup.\nNote: phone-scans-screen QR needs Wi-Fi Aware and is "
-            "not available via adb."))
-        qhint.setWordWrap(True)
-        ql.addWidget(qhint)
-        self.qr_img = QLabel(tr("أدخل العنوان والرمز في تبويب 'برمز' أولًا",
-                                "Fill address & code in the Code tab first"))
-        self.qr_img.setAlignment(Qt.AlignCenter)
-        self.qr_img.setMinimumHeight(180)
-        ql.addWidget(self.qr_img)
-        rowq = QHBoxLayout()
-        btn_gen = QPushButton(tr("توليد / تحديث QR", "Generate / refresh QR"))
-        btn_gen.clicked.connect(self.refresh_qr)
-        btn_save = QPushButton(tr("حفظ PNG...", "Save PNG..."))
-        btn_save.clicked.connect(self.save_qr)
-        rowq.addWidget(btn_gen)
-        rowq.addWidget(btn_save)
-        rowq.addStretch(1)
-        ql.addLayout(rowq)
-        tabs.addTab(qr_w, tr("QR يدوي", "Manual QR"))
+        self.pair_status = QLabel("")
+        self.pair_status.setWordWrap(True)
+        cl.addWidget(self.pair_status)
+        cl.addStretch(1)
+        tabs.addTab(code_w, tr("الاقتران برمز", "Pairing code"))
 
         self._tabs = tabs
         lay.addWidget(tabs)
-        idx = {"scan": 0, "code": 1, "qr": 2}.get(start_tab, 0)
+        idx = {"scan": 0, "qr": 0, "code": 1}.get(start_tab, 1)
         tabs.setCurrentIndex(idx)
+        tabs.currentChanged.connect(self._on_tab_changed)
 
-        self.addr.textChanged.connect(self._live_qr)
-        self.code.textChanged.connect(self._live_qr)
+        self._new_scan_credentials()
 
         from PyQt5.QtCore import QTimer
         self._t = QTimer(self)
         self._t.timeout.connect(self.refresh_readiness)
         self._t.start(4000)
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.timeout.connect(self._tick_countdown)
+        self._countdown_timer.start(1000)
+        self._close_timer = QTimer(self)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.timeout.connect(self.accept)
+        # never call adb from the constructor: the first look happens once
+        # the dialog is on screen and the event loop can deliver the result
+        QTimer.singleShot(0, self.refresh_readiness)
+        QTimer.singleShot(0, lambda: self._on_tab_changed(
+            self._tabs.currentIndex()))
 
-        if start_tab in ("qr", "scan"):
-            threading.Thread(target=self.scan_watch_loop,
-                             daemon=True).start()
+    # --- scan tab ---------------------------------------------------------
+    def _new_scan_credentials(self):
+        self._scan_name, self._scan_pwd = gen_pair_creds()
+        self.scan_uri = build_pairing_uri(self._scan_name, self._scan_pwd)
+        pm = make_qr_pixmap(self.scan_uri)
+        if pm is not None:
+            self.scan_qr_img.setPixmap(pm)
+        else:
+            self.scan_qr_img.setText(
+                tr("مكتبة qrcode غير مثبتة:\npip install qrcode[pil]",
+                   "qrcode lib missing:\npip install qrcode[pil]"))
+        self.scan_creds.setText(
+            f"{tr('اسم الخدمة', 'Service')}: {self._scan_name}    "
+            f"{tr('الرمز', 'Code')}: {self._scan_pwd}")
 
-    def scan_watch_loop(self):
-        deadline = time.time() + 180
+    def _on_tab_changed(self, index):
+        if index == 0 and not self._scan_auto_started:
+            self._scan_auto_started = True
+            self.start_scan()
+
+    def retry_scan(self):
+        """New credentials, a fresh QR, and a new scan window."""
+        self.start_scan(new_creds=True)
+
+    def start_scan(self, new_creds=False):
+        if new_creds:
+            self._new_scan_credentials()
+        self._stop_scan = False
+        self._scan_started = True
+        self._scan_deadline = time.time() + self.SCAN_SECONDS
+        self.retry_btn.hide()
+        self._set_scan_status_text(tr("بانتظار مسح الهاتف للرمز...",
+                                      "Waiting for the phone to scan..."))
+        threading.Thread(target=self.scan_watch_loop, daemon=True).start()
+
+    def _tick_countdown(self):
+        if not self._scan_started:
+            return
+        left = max(0, int(self._scan_deadline - time.time()))
+        if left:
+            self.countdown.setText(
+                tr(f"الوقت المتبقي: {left // 60}:{left % 60:02d}",
+                   f"Time left: {left // 60}:{left % 60:02d}"))
+        else:
+            self.countdown.setText(tr("انتهى الوقت", "Time is up"))
+
+    def _set_scan_status_text(self, text):
+        self.scan_status.setText(text)
+
+    def _set_pair_status_text(self, text):
+        self.pair_status.setStyleSheet("")
+        self.pair_status.setText(text)
+
+    def _on_scan_finished(self, ok):
+        self._scan_started = False
+        if not ok:
+            self.countdown.setText("")
+            self.retry_btn.show()
+
+    def scan_watch_loop(self, name=None, pwd=None):
+        """Watch mDNS, pair, then connect the phone that just paired.
+
+        Returns True when the link was verified. The scan only ever leaves
+        through `scan_finished`, so a failure always restores the dialog
+        instead of leaving it on "pairing..." forever.
+        """
+        name = name or self._scan_name
+        pwd = pwd or self._scan_pwd
+        deadline = time.time() + self.SCAN_SECONDS
         paired_addr = None
         while time.time() < deadline:
-            if getattr(self, "_stop_scan", False):
-                return
+            if self._stop_scan:
+                return False
             out = sh(["adb", "mdns", "services"], 6)
-            addr = find_pairing_service(out, self._scan_name)
+            addr = find_pairing_service(out, name)
             if addr:
-                status = tr("تم العثور على الهاتف - جارٍ الاقتران...",
-                            "Phone found - pairing...")
-                self.scan_status_safe(status)
-                pout = sh(["adb", "pair", addr, self._scan_pwd], 25)
-                if "Success" not in pout and "success" not in pout:
-                    self.scan_status_safe(tr("فشل الاقتران x أعد المحاولة",
-                                             "Pairing failed x retry"))
-                    return
+                self.scan_status_ready.emit(
+                    tr("تم العثور على الهاتف - جارٍ الاقتران...",
+                       "Phone found - pairing..."))
+                pout = sh(["adb", "pair", addr, pwd], 25)
+                if "success" not in pout.lower():
+                    reason = friendly_pair_error(pout)
+                    self.scan_status_ready.emit(
+                        tr(f"فشل الاقتران: {reason}",
+                           f"Pairing failed: {reason}"))
+                    self.scan_finished.emit(False)
+                    return False
                 paired_addr = addr
                 break
             time.sleep(1)
         if paired_addr is None:
-            self.scan_status_safe(tr("انتهت المهلة - لم يتم مسح الرمز",
-                                     "Timed out - QR was not scanned"))
-            return
+            if not self._stop_scan:
+                self.scan_status_ready.emit(
+                    tr("انتهت المهلة - لم يمسح الهاتف الرمز",
+                       "Timed out - the phone did not scan the code"))
+                self.scan_finished.emit(False)
+            return False
+        ok, msg = self._connect_paired_host(paired_addr,
+                                            self.scan_status_ready.emit)
+        if not ok:
+            self.scan_status_ready.emit(msg)
+            self.scan_finished.emit(False)
+            return False
+        self.scan_status_ready.emit(msg)
+        notify(tr("تم الاقتران والاتصال", "Paired and connected"), msg)
+        self.scan_finished.emit(True)
+        self.scan_done.emit()
+        return True
+
+    def _connect_paired_host(self, paired_addr, status):
+        """Connect and verify on the host that just paired. (ok, message).
+
+        The connect advert lives on another port and appears a moment later,
+        so wait for it - but only for the same host. Any other phone on the
+        network is irrelevant here.
+        """
+        host = target_host(paired_addr)
         conn_addr = None
-        deadline2 = time.time() + 30
-        while time.time() < deadline2 \
-                and not getattr(self, "_stop_scan", False):
+        deadline = time.time() + self.CONNECT_WAIT_SECONDS
+        while time.time() < deadline and not self._stop_scan:
             out = sh(["adb", "mdns", "services"], 6)
-            conn_addr = find_connect_service(out)
+            conn_addr = find_connect_service_for_host(out, host)
             if conn_addr:
                 break
             time.sleep(1)
-        target = conn_addr or paired_addr
-        sh(["adb", "connect", target], 12)
-        states = {d["serial"] for d in list_devices()
-                  if d["state"] == "device"}
-        if target in states or conn_addr:
-            serial = device_serial(target)
-            model = sh(["adb", "-s", target, "shell",
-                        "getprop ro.product.model"], 6).strip() or "?"
-            save_cache_entry(serial, target, model.replace("_", " "))
-            notify(tr("تم الاقتران والاتصال ",
-                      "Paired && connected "), target)
-            self.kick_refresh()
-            self.scan_done.emit()
-            return
-        self.scan_status_safe(tr("اقترن لكن لم يتصل - جرّب زر إعادة الاتصال",
-                                 "Paired but connect failed - try reconnect"))
+        if not conn_addr:
+            return False, tr(
+                f"تم الاقتران، لكن الهاتف على {host} لم يعلن خدمة اتصال - "
+                f"أعد المحاولة",
+                f"Paired, but the phone at {host} never advertised a connect "
+                f"service - try again")
+        status(tr(f"جارٍ الاتصال بـ {conn_addr}...",
+                  f"Connecting to {conn_addr}..."))
+        ok, serial, reason = connect_and_verify(conn_addr, "")
+        if not ok:
+            return False, tr(f"تم الاقتران، لكن الاتصال بـ {conn_addr} فشل: "
+                             f"{reason}",
+                             f"Paired, but connecting to {conn_addr} failed: "
+                             f"{reason}")
+        probe = probe_device(conn_addr)
+        serial = norm_serial(serial) or probe["serial"]
+        label = probe["model"] or serial or conn_addr
+        if serial:
+            save_cache_entry(serial, conn_addr, label)
+        if _tray_ref is not None:
+            _tray_ref.kick_refresh()
+        return True, tr(f"متصل بـ {label} ({conn_addr})",
+                        f"Connected to {label} ({conn_addr})")
 
     def done(self, r):
         self._stop_scan = True
         super().done(r)
 
-    def scan_status_safe(self, text):
-        from PyQt5.QtCore import QTimer as _Q
-        _Q.singleShot(0, lambda: self.scan_status.setText(text))
-
-    def _live_qr(self):
-        if self._tabs.currentIndex() == 1 and \
-                self.addr.text().strip() and self.code.text().strip():
-            self.refresh_qr()
-
+    # --- readiness checklist (worker) ------------------------------------
     def refresh_readiness(self):
-        usb = [d for d in list_devices() if d["usb"]]
-        dev_state = None
-        if usb:
-            st = usb[0]["state"]
-            dev_state = st if st in ("device", "unauthorized", "offline") \
-                else None
-        wifi_dbg = None
-        if dev_state == "device":
-            w = get_wireless_debugging_enabled(usb[0]["serial"])
-            wifi_dbg = {True: True, False: False}.get(w)
+        """Start a background check; the QTimer never blocks the GUI."""
+        if self._readiness_busy:
+            return
+        self._readiness_busy = True
+        threading.Thread(target=self._readiness_worker, daemon=True).start()
+
+    def _readiness_worker(self):
+        try:
+            usb = [d for d in list_devices() if d["usb"]]
+            dev_state = None
+            if usb:
+                st = usb[0]["state"]
+                dev_state = st if st in ("device", "unauthorized",
+                                         "offline") else None
+            wifi_dbg = None
+            if dev_state == "device":
+                wifi_dbg = get_wireless_debugging_enabled(usb[0]["serial"])
+            items = evaluate_readiness(dev_state, wifi_dbg)
+        except Exception as exc:            # a broken adb must not kill it
+            log(f"readiness: {exc!r}")
+            items = evaluate_readiness(None, None)
+        finally:
+            self._readiness_busy = False
+        self.readiness_ready.emit(items)
+
+    def _on_readiness(self, items):
         marks = {True: "<span style='color:#2ecc71'>[ OK ]</span>",
                  False: "<span style='color:#e74c3c'>[FAIL]</span>",
                  None: "<span style='color:#f39c12'>[TODO]</span>"}
-        lines = []
-        for okk, ar, en in evaluate_readiness(dev_state, wifi_dbg):
-            lang_en = S.get("lang") == "en"
-            lines.append(f"{marks[okk]} {en if lang_en else ar}")
+        lang_en = S.get("lang") == "en"
+        lines = [f"{marks[okk]} {en if lang_en else ar}"
+                 for okk, ar, en in items]
         self.readiness.setText("<br>".join(lines))
 
-    def current_uri(self):
-        addr = self.addr.text().strip()
-        code = self.code.text().strip()
-        if not re.match(r"^\S+:\d+$", addr) or not re.match(r"^\d{6}$", code):
-            return None
-        return build_pairing_uri(f"awm-{addr.split(':')[0].replace('.', '-')}",
-                                 code + "@" + addr)
-
-    def refresh_qr(self):
-        uri = self.current_uri()
-        if uri is None:
-            notify(tr("بيانات ناقصة", "Invalid input"),
-                   tr("أكمل العنوان والرمز أولًا",
-                      "Complete the address and code first"))
-            return
-        pm = make_qr_pixmap(uri, box_pixels=4)
-        if pm is None:
-            self.qr_img.setText(
-                tr("مكتبة qrcode غير مثبتة:\npip install qrcode[pil]",
-                   "qrcode lib missing:\npip install qrcode[pil]"))
-            return
-        self.qr_img.setPixmap(pm.scaled(
-            200, 200, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-
-    def save_qr(self):
-        uri = self.current_uri()
-        if uri is None:
-            notify(tr("بيانات ناقصة", "Invalid input"),
-                   tr("أكمل العنوان والرمز أولًا",
-                      "Complete the address and code first"))
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            None, tr("حفظ رمز QR", "Save QR"),
-            os.path.join(desktop_dir(), "adb_pairing_qr.png"),
-            "PNG (*.png)")
-        if not path:
-            return
-        okflag = save_qr_png(uri, path)
-        notify(tr("حفظ QR", "QR save"),
-               path if okflag else tr("مكتبة qrcode غير مثبتة",
-                                      "qrcode lib missing"))
-
+    # --- code tab ---------------------------------------------------------
     def scan(self):
-        targets = mdns_pairing_targets()
+        """The mDNS Find button: `adb mdns services` in a worker."""
+        self.find_btn.setEnabled(False)
+        self.pair_status.setStyleSheet("")
+        self.pair_status.setText(tr("جارٍ البحث...", "Searching..."))
+
+        def work():
+            try:
+                targets = mdns_pairing_targets()
+            except Exception as exc:
+                log(f"pair find: {exc!r}")
+                targets = []
+            self.scan_targets_ready.emit(targets)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_scan_targets(self, targets):
+        self.find_btn.setEnabled(True)
+        self.pair_status.setText("")
         if targets:
             name, ok = QInputDialog.getItem(
                 self, tr("خدمات الاقتران", "Pairing services"),
@@ -2976,35 +3355,63 @@ class PairDialog(QDialog):
             if ok and name:
                 self.addr.setText(name)
         else:
-            notify(tr("لا نتائج", "Nothing found"),
-                   tr("افتح نافذة الإقران على الهاتف أولًا",
-                      "Open the pairing dialog on the phone first"))
+            self.pair_status.setText(
+                tr("لا نتائج - افتح نافذة الإقران على الهاتف أولًا",
+                   "Nothing found - open the pairing dialog on the phone "
+                   "first"))
+
+    def _set_code_inputs_enabled(self, enabled):
+        for w in (self.addr, self.find_btn, self.code, self.pair_btn):
+            w.setEnabled(enabled)
 
     def pair(self):
         addr = self.addr.text().strip()
         code = self.code.text().strip()
         if not re.match(r"^\S+:\d+$", addr) or not re.match(r"^\d{6}$", code):
-            notify(tr("بيانات ناقصة", "Invalid input"),
-                   tr("تحقق من العنوان والرمز", "Check address and code"))
+            self.pair_status.setStyleSheet("color:#e74c3c")
+            self.pair_status.setText(
+                tr("تحقق من العنوان والرمز (6 أرقام)",
+                   "Check the address and the 6-digit code"))
             return
+        if self._pair_busy:
+            return
+        self._pair_busy = True
+        self._stop_scan = False
+        self._set_code_inputs_enabled(False)
+        self.pair_btn.setText(tr("جارٍ الاقتران...", "Pairing..."))
+        self.pair_status.setStyleSheet("")
+        self.pair_status.setText(tr("جارٍ الاقتران...", "Pairing..."))
+        threading.Thread(target=self._pair_worker, args=(addr, code),
+                         daemon=True).start()
 
-        def job():
-            out = sh(["adb", "pair", addr, code], 25)
-            ok = "Success" in out or "success" in out
-            if ok:
-                conn = mdns_targets()[:1]
-                if conn:
-                    sh(["adb", "connect", conn[0]], 12)
-                notify(tr("تم الاقتران ", "Paired "),
-                       tr("يمكنك الاتصال الآن", "You can now connect"))
-            else:
-                notify(tr("فشل الاقتران x", "Pairing failed x"),
-                       tr("تأكد من الرمز وأن النافذة مفتوحة",
-                          "Check the code and keep the dialog open"))
-            if _tray_ref is not None:
-                _tray_ref.kick_refresh()
-        threading.Thread(target=job, daemon=True).start()
-        self.accept()
+    def _pair_worker(self, addr, code):
+        out = sh(["adb", "pair", addr, code], 25)
+        if "success" not in out.lower():
+            reason = friendly_pair_error(out)
+            self.pair_result.emit(
+                False, tr(f"فشل الاقتران: {reason}",
+                          f"Pairing failed: {reason}"))
+            return
+        self.pair_status_ready.emit(
+            tr("تم الاقتران - بانتظار خدمة الاتصال...",
+               "Paired - waiting for the connect service..."))
+        ok, msg = self._connect_paired_host(addr, self.pair_status_ready.emit)
+        if ok:
+            notify(tr("تم الاقتران والاتصال", "Paired and connected"), msg)
+        self.pair_result.emit(ok, msg)
+
+    def _on_pair_result(self, ok, msg):
+        self._pair_busy = False
+        self.pair_btn.setText(tr("اقتران واتصال", "Pair and connect"))
+        self.pair_status.setStyleSheet(
+            "color:#2ecc71" if ok else "color:#e74c3c")
+        self.pair_status.setText(msg)
+        if ok:
+            # same outcome as a successful QR scan, but leave the result on
+            # screen long enough to read it
+            self._close_timer.start(self.PAIR_CLOSE_MS)
+        else:
+            self._set_code_inputs_enabled(True)
 
 
 class DropZone(QWidget):
@@ -3119,6 +3526,7 @@ def main_menu_sections(update_tag=None):
             ("open_log", tr("عرض السجل", "Open log")),
             ("check_updates", tr("التحقق من التحديثات",
                                  "Check for updates")),
+            ("about", tr("حول البرنامج", "About")),
         ]),
         ("app", [
             ("quit", tr("إنهاء", "Quit")),
@@ -3190,6 +3598,7 @@ class Tray(QSystemTrayIcon):
     op_refresh = pyqtSignal()
     state_ready = pyqtSignal(object)
     info_ready = pyqtSignal(str)
+    doctor_ready = pyqtSignal(str)
     busy_release = pyqtSignal(object)
 
     def __init__(self):
@@ -3213,6 +3622,8 @@ class Tray(QSystemTrayIcon):
         self.busy_release.connect(self.on_busy_release)
         self.info_ready.connect(lambda text: QMessageBox.information(
             None, tr("معلومات الجهاز", "Device info"), text))
+        self.doctor_ready.connect(lambda text: QMessageBox.information(
+            None, tr("فحص النظام", "Doctor"), text))
 
         self.update_release = None
         self.serials = {}
@@ -3226,7 +3637,7 @@ class Tray(QSystemTrayIcon):
         self.setContextMenu(self.menu)
         self.activated.connect(self.on_activated)
         self.setIcon(status_icon("busy"))
-        self.setToolTip("ADB Wireless: scanning...")
+        self.setToolTip(f"{APP_NAME}: scanning...")
 
         self.menu.aboutToHide.connect(self.on_menu_hidden)
         threading.Thread(target=self._poll_loop, daemon=True).start()
@@ -3254,6 +3665,7 @@ class Tray(QSystemTrayIcon):
             "doctor": self.doctor,
             "open_log": lambda: open_in_file_manager(LOG_FILE),
             "check_updates": lambda: self.check_updates(manual=True),
+            "about": lambda: AboutDialog().exec_(),
             "update_now": self.apply_update,
             "whats_new": lambda: open_url(
                 (self.update_release or {}).get("url")
@@ -3665,6 +4077,7 @@ class Tray(QSystemTrayIcon):
             self.rebuild_device_items()
 
     def apply_settings(self, lang_changed=False):
+        apply_layout_direction()
         if lang_changed:
             self.build_static()
             self._sig = None
@@ -3763,6 +4176,15 @@ class Tray(QSystemTrayIcon):
         self.header.setText(menu_summary(self.view, self.suspended))
 
         if not rows:
+            # The first-run menu must lead somewhere: an enabled action that
+            # opens pairing, right under the header.
+            add = self.menu.addAction(
+                theme_icon("add_device"),
+                tr("إضافة جهاز...", "Add a device..."))
+            add.triggered.connect(
+                lambda: PairDialog(start_tab="scan").exec_())
+            self.empty_add_action = add
+            self._add(add)
             a = self.menu.addAction(tr("لا توجد أجهزة", "No devices"))
             a.setEnabled(False)
             self._add(a)
@@ -4256,40 +4678,50 @@ class Tray(QSystemTrayIcon):
         self.run_job(job)
 
     def doctor(self):
-        adb_v = sh(["adb", "version"], 6).splitlines()
-        adb_line = adb_v[0] if adb_v else tr("غير مثبت", "not installed")
-        adb_path = shutil.which("adb") or "-"
-        scrcpy_path = shutil.which("scrcpy") or tr("غير مثبت", "not installed")
-        mdns_raw = sh(["adb", "mdns", "check"], 8).strip()
-        mdns_ok = "mdns daemon version" in mdns_raw.lower()
-        mdns = mdns_raw or tr("غير مدعوم", "unsupported")
-        online = [r for r in self.view if r["online"]]
-        lines = [
-            f"{tr('النسخة', 'Version')} : v{__version__}",
-            f"adb : {adb_line} [{adb_path}]",
-            f"scrcpy : {scrcpy_path}",
-            f"mDNS : {mdns}",
-        ]
-        if not mdns_ok:
-            lines.append(
-                tr("  تنبيه: بدون mDNS لن يعمل الاكتشاف التلقائي ولا اقتران "
-                   "QR، وسيضطر البرنامج لاستخدام tcpip",
-                   "  Note: without mDNS there is no auto-discovery or QR "
-                   "pairing, and the tool must fall back to tcpip"))
-        lines.append(f"{tr('شبكة الحاسب', 'This machine')} : {lan_info()}")
-        if not IS_WINDOWS and not IS_MACOS and shutil.which("systemctl"):
-            watch = sh(["systemctl", "--user", "is-active",
-                        "adbwatch.service"], 6).strip()
-            lines.append(
-                f"{tr('خدمة المراقبة', 'Watch service')} : "
-                f"{tr('تعمل', 'running') if watch == 'active' else watch}")
-        lines.append(f"{tr('أجهزة معروفة', 'Known devices')} : "
-                     f"{len(self.view)}")
-        lines.append(f"{tr('متصلة الآن', 'Connected now')} : {len(online)}")
-        for r in online:
-            lines.append(f"  {r['label']} [{r['tag']}] {r['target']}")
-        QMessageBox.information(None, tr("فحص النظام", "Doctor"),
-                                "\n".join(lines))
+        """Gather diagnostics in a worker; the menu never freezes.
+
+        `adb version`, `adb mdns check` and `systemctl` can each take seconds
+        on a stalled server - on the GUI thread that looked like a hung menu.
+        """
+        def job():
+            view = list(self.view)
+            adb_v = sh(["adb", "version"], 6).splitlines()
+            adb_line = adb_v[0] if adb_v else tr("غير مثبت", "not installed")
+            adb_path = shutil.which("adb") or "-"
+            scrcpy_path = shutil.which("scrcpy") or tr("غير مثبت",
+                                                       "not installed")
+            mdns_raw = sh(["adb", "mdns", "check"], 8).strip()
+            mdns_ok = "mdns daemon version" in mdns_raw.lower()
+            mdns = mdns_raw or tr("غير مدعوم", "unsupported")
+            online = [r for r in view if r["online"]]
+            lines = [
+                f"{tr('النسخة', 'Version')} : v{__version__}",
+                f"adb : {adb_line} [{adb_path}]",
+                f"scrcpy : {scrcpy_path}",
+                f"mDNS : {mdns}",
+            ]
+            if not mdns_ok:
+                lines.append(
+                    tr("  تنبيه: بدون mDNS لن يعمل الاكتشاف التلقائي ولا "
+                       "اقتران QR، وسيضطر البرنامج لاستخدام tcpip",
+                       "  Note: without mDNS there is no auto-discovery or "
+                       "QR pairing, and the tool must fall back to tcpip"))
+            lines.append(f"{tr('شبكة الحاسب', 'This machine')} : "
+                         f"{lan_info()}")
+            if not IS_WINDOWS and not IS_MACOS and shutil.which("systemctl"):
+                watch = sh(["systemctl", "--user", "is-active",
+                            "adbwatch.service"], 6).strip()
+                lines.append(
+                    f"{tr('خدمة المراقبة', 'Watch service')} : "
+                    f"{tr('تعمل', 'running') if watch == 'active' else watch}")
+            lines.append(f"{tr('أجهزة معروفة', 'Known devices')} : "
+                         f"{len(view)}")
+            lines.append(f"{tr('متصلة الآن', 'Connected now')} : "
+                         f"{len(online)}")
+            for r in online:
+                lines.append(f"  {r['label']} [{r['tag']}] {r['target']}")
+            self.doctor_ready.emit("\n".join(lines))
+        self.run_job(job, blocking=False)
 
     def on_op_done(self, title, msg):
         notify(title, msg)
@@ -4340,6 +4772,47 @@ def log(msg):
         pass
 
 
+def install_excepthooks():
+    """Log uncaught exceptions from the GUI and every worker thread.
+
+    The tray starts with stdout/stderr on /dev/null, so an exception in a
+    worker vanished without a trace - the QR scan thread crashed on an
+    AttributeError and the dialog sat on "pairing..." forever. Both hooks
+    write the full traceback to LOG_FILE and then call the default hook, so
+    a terminal run still prints to stderr. Neither hook can kill the tray.
+    """
+    default_excepthook = sys.excepthook
+    default_thread_hook = getattr(threading, "excepthook", None)
+
+    def log_traceback(prefix, exc_type, exc, tb):
+        try:
+            text = "".join(traceback.format_exception(exc_type, exc, tb))
+            log(f"{prefix}:\n{text.rstrip()}")
+        except Exception:
+            pass
+
+    def hook(exc_type, exc, tb):
+        log_traceback("uncaught exception", exc_type, exc, tb)
+        try:
+            default_excepthook(exc_type, exc, tb)
+        except Exception:
+            pass
+
+    def thread_hook(args):
+        name = getattr(getattr(args, "thread", None), "name", "?")
+        log_traceback(f"uncaught exception in thread {name}",
+                      args.exc_type, args.exc_value, args.exc_traceback)
+        if default_thread_hook is not None:
+            try:
+                default_thread_hook(args)
+            except Exception:
+                pass
+
+    sys.excepthook = hook
+    if default_thread_hook is not None:
+        threading.excepthook = thread_hook
+
+
 def main():
     lock_sock = acquire_single_instance_lock()
     if lock_sock is None and "--restarted" in sys.argv:
@@ -4357,7 +4830,11 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     ensure_icon_theme()
+    # Stable on purpose: the Linux status-notifier identity derives from it,
+    # and changing it makes the panel drop the icon after an update.
     app.setApplicationName("adb-wireless-manager")
+    install_excepthooks()
+    apply_layout_direction()
 
     log(f"starting v{__version__} (pid={os.getpid()})")
     state = {"tray": None, "tries": 0, "warned": False}

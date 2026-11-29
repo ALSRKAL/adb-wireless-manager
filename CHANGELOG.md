@@ -3,6 +3,78 @@
 Every release is listed here, newest first. The section for a version is
 also the text of its GitHub release, so the tray's "What's new" shows it.
 
+## 15.3.0 - 2026-11-30
+
+This release also includes the 15.2.0 tray icon fix and new look, which
+were never published separately.
+
+### Pairing: the phone you paired is the phone you get
+
+- QR auto-pairing connected whichever paired phone advertised first. It now
+  waits for the connect service of the phone that just paired, verifies the
+  link with a real command round-trip, saves its real serial and model (never
+  "?"), refreshes the tray, and closes only on success. A crash in the scan
+  thread used to leave the dialog on "pairing..." forever; a failure now says
+  what adb said, with **Try again**.
+- Code pairing had the same wrong-phone pick and closed the dialog before
+  pairing even started. It now keeps the dialog open, disables the inputs, and
+  shows the real result: connected to X, or the adb reason.
+- The CLI `pair` matches the connect advert by the pairing host too.
+- The QR scan starts when the **Scan QR** tab is opened (once), with a visible
+  countdown and a retry that regenerates the credentials.
+- The unusable **Manual QR** tab (`P:<code>@<addr>`, which no phone accepts)
+  is gone. The pairing QR is rendered on an integer module grid with the
+  spec's 4-module quiet zone, in memory, so cameras read it reliably.
+
+### The tray never freezes and never hides a crash
+
+- The readiness check and **Doctor** run in workers and deliver their results
+  through signals; neither blocks the menu on `adb` or `systemctl`.
+- Uncaught exceptions in the GUI or any worker thread are written to the log
+  with their traceback, while the default stderr output stays.
+
+### Settings, Arabic and first run
+
+- Settings is rebuilt as tabs - General, Connection, Mirror and DeX, HDMI
+  capture (Linux) - and exposes every user-facing setting, including
+  auto-reconnect, transport, failover, connect timeout, DeX profile and the
+  capture card. An invalid virtual-display size blocks saving with an inline
+  message; unsafe scrcpy flags get a warning; a changed watch interval offers
+  to restart `adbwatch` in a worker.
+- Arabic switches the whole app - menus and every dialog - to right-to-left.
+- New **Tools → About**: version, install kind, path, tool versions, and links
+  to Releases, Changelog and Issues.
+- With no devices, the menu offers an enabled **Add a device...** that opens
+  the QR pairing tab.
+
+### Windows and the release pipeline
+
+- The Windows CLI disconnects every wireless link of the phone, not just the
+  named one, and `watch` keeps paused phones off like the bash loop.
+- `install.ps1` adds a Start Menu shortcut; the new `uninstall.ps1` removes
+  both shortcuts and stops the tray.
+- Dependabot keeps dependency floors instead of raising them
+  (`increase-if-necessary`), which would have broken apt's PyQt5 5.15.10.
+- The release workflow has a `workflow_dispatch` dry run that builds all three
+  binaries as artifacts and never publishes, so action upgrades can be
+  validated before a tag.
+
+### ملخص عربي
+
+- يتضمن هذا الإصدار أيضًا إصلاح أيقونة 15.2.0 ومظهرها الجديد، اللذين لم
+  يُنشرا منفصلين.
+- الاقتران يتصل بالهاتف الذي اقترنته فعلًا: يطابق المضيف، ويتحقق من الاتصال،
+  ويحفظ الرقم التسلسلي والطراز الحقيقيين. فشل المسح يعرض السبب وزر إعادة
+  المحاولة بدل نافذة معلّقة، والاقتران بالرمز يبقي النافذة مفتوحة حتى النتيجة.
+- رمز QR واضح بهوامش المواصفة، وتبويب QR اليدوي غير القابل للاستخدام حُذف.
+- فحص الجاهزية و«فحص النظام» يعملان في الخلفية، وأي انهيار في أي خيط يُسجَّل
+  مع أثره.
+- الإعدادات صارت تبويبات وتضم كل الخيارات، والعربية من اليمين إلى اليسار،
+  ومعها نافذة «حول البرنامج» وزر «إضافة جهاز» عند عدم وجود أجهزة.
+- سطر أوامر ويندوز يفصل كل اتصالات الهاتف ويحافظ على الموقوف، والمثبّت يضيف
+  مدخل قائمة ابدأ مع `uninstall.ps1`، وتحديثات الاعتماديات تحافظ على الحدود
+  الدنيا، والإصدار له تشغيل تجريبي دون نشر.
+
 ## 15.2.0 - 2026-11-30
 
 ### Fixed: the tray icon vanished after an update (Linux)

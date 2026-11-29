@@ -48,7 +48,7 @@ done
 
 title "PowerShell"
 if command -v pwsh >/dev/null 2>&1; then
-    for f in scripts/adbconnect.ps1 install.ps1; do
+    for f in scripts/adbconnect.ps1 install.ps1 uninstall.ps1; do
         if pwsh -NoProfile -Command \
             "\$null = [scriptblock]::Create((Get-Content -Raw $f))" \
             >/dev/null 2>&1

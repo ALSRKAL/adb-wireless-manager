@@ -8,5 +8,9 @@ updates:
       interval: weekly
   - package-ecosystem: pip
     directory: /
+    # Raise a floor only when the new version is actually required. The
+    # default strategy rewrote `PyQt5>=5.15` into the newest release, which
+    # breaks apt-based installs (Ubuntu ships PyQt5 5.15.10) and qrcode 7.
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: weekly

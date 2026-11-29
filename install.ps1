@@ -45,22 +45,29 @@ $cli = Join-Path $Dir 'scripts\adbconnect.ps1'
 Write-Ok "CLI ready: powershell -ExecutionPolicy Bypass -File `"$cli`" connect"
 
 $startup = [Environment]::GetFolderPath('Startup')
+$programs = [Environment]::GetFolderPath('Programs')
 $wscript = New-Object -ComObject WScript.Shell
-$lnk = $wscript.CreateShortcut((Join-Path $startup 'ADB Wireless Tray.lnk'))
 $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
 if (-not $pyw) {
     $guess = Join-Path (Split-Path -Parent $python.Source) 'pythonw.exe'
     if (Test-Path $guess) { $pyw = @{ Source = $guess } }
 }
 if ($pyw) {
-    $lnk.TargetPath = $pyw.Source
-    $lnk.Arguments  = "`"$Dir\tray\adbtray.py`""
-    $lnk.WorkingDirectory = $Dir
-    $lnk.Description = 'ADB Wireless Manager tray icon'
-    $lnk.Save()
-    Write-Ok "Tray autostart -> $startup\ADB Wireless Tray.lnk"
+    # Autostart at login, plus a Start Menu entry so the tray can be
+    # started by hand (and found like any other installed app).
+    foreach ($target in @(
+            (Join-Path $startup 'ADB Wireless Tray.lnk'),
+            (Join-Path $programs 'ADB Wireless Manager.lnk'))) {
+        $lnk = $wscript.CreateShortcut($target)
+        $lnk.TargetPath = $pyw.Source
+        $lnk.Arguments  = "`"$Dir\tray\adbtray.py`""
+        $lnk.WorkingDirectory = $Dir
+        $lnk.Description = 'ADB Wireless Manager tray icon'
+        $lnk.Save()
+        Write-Ok "Shortcut -> $target"
+    }
 } else {
-    Write-Warn2 "Could not find pythonw.exe - tray autostart skipped."
+    Write-Warn2 "Could not find pythonw.exe - shortcuts skipped."
 }
 
 Write-Host ""
