@@ -2718,9 +2718,11 @@ class TrayLookTests(unittest.TestCase):
         gs = mock.Mock(return_value=mock.Mock(stdout="'Yaru'\n"))
         self.assertEqual(adbtray.desktop_icon_theme(run=gs), "Yaru")
         none = mock.Mock(return_value=mock.Mock(stdout=""))
+        # os.path.join uses '\' on Windows; the probe must not care
         self.assertEqual(
             adbtray.desktop_icon_theme(
-                run=none, exists=lambda p: p.endswith("/Adwaita")),
+                run=none,
+                exists=lambda p: p.replace("\\", "/").endswith("/Adwaita")),
             "Adwaita")
         broken = mock.Mock(side_effect=OSError)
         self.assertEqual(adbtray.desktop_icon_theme(
