@@ -178,6 +178,7 @@ From the command line:
 
 ```bash
 ./scripts/adbconnect.sh reconnect    # mDNS discovery plus saved ports
+./scripts/adbconnect.sh reconnect R5CX15D4P7P   # bring back this phone only
 ./scripts/adbconnect.sh watch        # healing loop
 ./scripts/adbconnect.sh list         # current adb devices
 ./scripts/adbconnect.sh disconnect   # drop wireless links on this machine
@@ -411,10 +412,13 @@ gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings
 
 | Event | Result |
 |-------|--------|
-| Network drops and returns | The watch service or the tray restores the link |
+| Network drops and returns | The tray restores the link by itself within seconds (measured: 7 s); the watch service too on Linux |
+| The adb server dies (crash, laptop resume) | Everything comes back (measured: 17 s) |
+| The watch service crashes or is updated | It restarts in 10 s and the adb server and every phone stay connected |
 | Computer reboots | The autostarted tray and watch service reconnect at login |
 | Phone reboots | Its wireless port changes; mDNS discovery finds the new one |
-| You disconnect a device yourself | It stays offline until you reconnect it; the healing loop skips it |
+| Android turns wireless debugging off while the cable is in | The tray switches it back on and reconnects |
+| You disconnect a device yourself (tray or CLI) | Every wireless link of it is dropped and it stays offline - even when adb re-attaches it by itself - until you reconnect it |
 | You unpair on the phone | Run `pair`, or connect the cable once more |
 | You pull the cable mid-mirror | The CLI moves the mirror to the wireless link; the adb wireless link was never dropped |
 
@@ -447,7 +451,8 @@ tray's settings window. The bash CLI also reads `KEY=VALUE` overrides from
 | `MAX_RETRIES` | 3 | Connection attempts per address |
 | `CONNECT_TIMEOUT` | 6 | Seconds per `adb connect` |
 | `MDNS_WAIT` | 20 | Seconds to wait for an mDNS advert |
-| `WATCH_INTERVAL` | 20 | Seconds between healing passes |
+| `WATCH_INTERVAL` | 20 | Seconds between healing passes of the watch service (the tray checks every 5 s) |
+| `auto_reconnect` (tray, `settings.json`) | true | Reconnect dropped links without asking; false brings back the "Reconnect now?" prompt |
 | `AUTO_SCRCPY` | true | Launch scrcpy after a successful connect |
 | `LOW_LATENCY` | true | Mirror at 60 fps with a short audio buffer; false restores scrcpy defaults |
 | `HID_MODE` | false | Mirror with a UHID keyboard (real device, like OTG; scrcpy 2.4+). The mouse keeps scrcpy's default: free pointer, click inside the window = touch |

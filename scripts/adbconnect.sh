@@ -12,7 +12,7 @@
 set -uo pipefail
 IFS=$'\n\t'
 
-readonly VERSION="15.0.1"
+readonly VERSION="15.1.0"
 readonly SCRIPT_NAME="${0##*/}"
 # absolute path, so a detached failover supervisor can re-run this script
 _SP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)
@@ -223,6 +223,7 @@ declare -A T_AR=(
   [pair_fail]="فشل الاقتران. تأكد من الرمز وأن نافذة الاقتران ما زالت مفتوحة."
   [watch]="مراقبة مستمرة كل %s ثانية (Ctrl+C للإيقاف)..."
   [watch_lost]="انقطع %s - إعادة اتصال..."
+  [kept_off]="الجهاز %s مفصول بطلبك - أُبقي مفصولًا (أعده بأمر reconnect)."
   [doctor]="تشخيص البيئة"
   [bye]="تم."
 )
@@ -320,6 +321,7 @@ declare -A T_EN=(
   [pair_fail]="Pairing failed. Check the code and keep the pairing dialog open."
   [watch]="Watching every %ss (Ctrl+C to stop)..."
   [watch_lost]="%s dropped - reconnecting..."
+  [kept_off]="%s was disconnected by you - kept off (bring it back with reconnect)."
   [doctor]="Environment diagnostics"
   [bye]="Done."
 )
@@ -1668,12 +1670,23 @@ attach_known() { # serial target label -> 0 when connected and verified
     return 1
 }
 
-action_reconnect() { # explicit user action: overrides and clears suspensions
-    local serial target label rows ok=false
+known_device_matches() { # want serial target -> 0 when `want` names this phone
+    local want="$1" serial="$2" target="$3"
+    [[ -z "$want" ]] && return 0
+    [[ "$(printf '%s' "$want" | tr '[:lower:]' '[:upper:]')" \
+        == "$(printf '%s' "$serial" | tr '[:lower:]' '[:upper:]')" ]] && return 0
+    [[ "$want" == "$target" || "$want" == "${target%:*}" ]]
+}
+
+action_reconnect() { # [serial|ip|ip:port] - explicit user action
+    # Overrides and clears the pause - of the named phone only when one is
+    # given, so bringing one phone back never revives another the user paused.
+    local want="${1:-}" serial target label rows ok=false
     rows=$(known_devices)
     [[ -z "$rows" ]] && { log WARN "$(t cache_empty)"; return 1; }
     while IFS=$'\t' read -r serial target label; do
         [[ -z "${target:-}" ]] && continue
+        known_device_matches "$want" "$serial" "$target" || continue
         attach_known "$serial" "$target" "$label" && ok=true
     done <<< "$rows"
     [[ "$ok" == true ]]
@@ -1687,22 +1700,51 @@ action_list() {
     printf '%s\n' "$out" | sed 's/^/   /'
 }
 
+wireless_links_of() { # serial -> every live wireless transport of that phone
+    # A phone can hold several at once: an ip:port link and adb's own mDNS
+    # link ("adb-SERIAL-xyz._adb-tls-connect._tcp", serial in the name).
+    local want t up
+    want=$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]')
+    [[ -z "$want" ]] && return 0
+    while IFS= read -r t; do
+        is_net_transport "$t" || continue
+        up=$(printf '%s' "$t" | tr '[:lower:]' '[:upper:]')
+        if [[ "$up" == "ADB-$want-"* || "$(serial_of_target "$t")" == "$want" ]]; then
+            printf '%s\n' "$t"
+        fi
+    done < <(ready_targets)
+}
+
+drop_links() { # serial [extra target] - disconnect every wireless link
+    local t
+    while IFS= read -r t; do
+        [[ -n "$t" ]] && adbc disconnect "$t" >/dev/null 2>&1
+    done < <({ wireless_links_of "$1"; [[ -n "${2:-}" ]] && printf '%s\n' "$2"; } \
+             | awk 'NF && !seen[$0]++')
+}
+
 action_disconnect() { # suspends affected devices until the user reconnects
     # Host-side only. The phone keeps its Wireless-debugging toggle exactly
     # as the user left it: no `adb usb`, no `adb tcpip`, no adbd restart.
+    # Every wireless link of the phone goes, not just the one named: with
+    # two links up, dropping one used to leave the phone connected.
     local what="${1:-all}" target serial
     if [[ "$what" == "all" ]]; then
         while IFS= read -r target; do
-            [[ -z "$target" ]] && continue
+            is_net_transport "$target" || continue
             serial=$(serial_of_target "$target")
             [[ -n "$serial" ]] && suspend_add "$serial"
-        done < <(ready_targets | grep ':')
+        done < <(ready_targets)
         adbc disconnect >/dev/null 2>&1
         log OK "$(t disc "all")"
     else
         serial=$(serial_of_target "$what")
-        [[ -n "$serial" ]] && suspend_add "$serial"
-        adbc disconnect "$what" >/dev/null 2>&1
+        if [[ -n "$serial" ]]; then
+            suspend_add "$serial"
+            drop_links "$serial" "$what"
+        else
+            adbc disconnect "$what" >/dev/null 2>&1
+        fi
         log OK "$(t disc "$what")"
     fi
 }
@@ -1748,6 +1790,9 @@ action_pair() { # Android 11+ wireless debugging
 heal_one() { # serial target label - restore one dropped link, quietly
     local serial="$1" target="$2" label="$3" cand
     is_live "$target" && return 0
+    # already reachable over another of its own links (adb's mDNS link, a
+    # new port): adding a second link would only duplicate the phone
+    [[ -n "$(wireless_links_of "$serial")" ]] && return 0
     log WARN "$(t watch_lost "$target")"
     # scrcpy stays on-demand here: popping a mirror window out of a background
     # loop is intrusive.
@@ -1762,8 +1807,24 @@ heal_one() { # serial target label - restore one dropped link, quietly
     return 1
 }
 
-watch_pass() { # one healing sweep; NEVER touches user-suspended devices
+keep_paused_off() { # a phone the user disconnected stays disconnected
+    # adb re-attaches a paired phone by itself when it re-advertises (Wi-Fi
+    # rejoin, reboot), which used to undo the user's disconnect.
+    local serial t
+    while IFS= read -r serial; do
+        [[ -z "$serial" ]] && continue
+        while IFS= read -r t; do
+            [[ -z "$t" ]] && continue
+            adbc disconnect "$t" >/dev/null 2>&1
+            log INFO "$(t kept_off "$serial")"
+        done < <(wireless_links_of "$serial")
+    done < <(suspended_serials)
+}
+
+watch_pass() { # one healing sweep; NEVER reconnects user-suspended devices
     local serial target label
+    ( flock -w "$LOCK_WAIT" 9 || exit 0
+      keep_paused_off ) 9>"$LOCK_FILE"
     while IFS=$'\t' read -r serial target label; do
         [[ -z "${target:-}" ]] && continue
         is_suspended "$serial" && continue
@@ -1809,7 +1870,8 @@ Usage: $SCRIPT_NAME [command] [options]
 
 Commands:
   connect            (default) take USB-attached devices wireless and verify
-  reconnect, r       reconnect known devices without a cable (mDNS + cache)
+  reconnect, r [t]   reconnect known devices without a cable (mDNS + cache);
+                     name one (serial, ip or ip:port) to bring back only it
   pair [host:port] [code]
                      Android 11+ wireless pairing (auto mDNS discovery)
   watch, w           keep known devices connected (healing loop)
@@ -1962,7 +2024,7 @@ fi
 RC=0
 case "$CMD" in
     connect)      action_connect || RC=$?; action_list ;;
-    reconnect|r)  action_reconnect || RC=$?; action_list ;;
+    reconnect|r)  action_reconnect "${ARGS[0]:-}" || RC=$?; action_list ;;
     pair)         action_pair "${ARGS[0]:-}" "${ARGS[1]:-}" || RC=$? ;;
     watch|w)      action_watch ;;
     list|l)       action_list ;;

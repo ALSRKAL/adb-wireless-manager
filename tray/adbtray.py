@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QMenu, QMessageBox, QProgressBar, QPushButton,
                              QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-__version__ = "15.0.1"
+__version__ = "15.1.0"
 REPO = "ALSRKAL/adb-wireless-manager"
 REPO_URL = f"https://github.com/{REPO}"
 
@@ -118,6 +118,7 @@ DEFAULT_SETTINGS = {
     "capture_device": "auto",     # HDMI capture card for full DeX (Linux)
     "capture_size": "1920x1080",
     "capture_fps": 60,
+    "auto_reconnect": True,       # heal dropped links without asking
     "check_updates": True,
     "show_dropzone": False,
     "dropzone_geometry": None,
@@ -2259,6 +2260,85 @@ def make_icon(color, label="", outline=None):
     return icon
 
 
+# --- Automatic reconnection -------------------------------------------------
+# Every dropped wireless link comes back by itself, whatever dropped it
+# (network, sleep, adb server restart, phone reboot, IP change), unless the
+# user disconnected that phone here or in the CLI: that pause holds until
+# they reconnect it, even when adb re-attaches the phone on its own after a
+# Wi-Fi rejoin. The watch service (Linux) and the tray share one lock, so
+# they never race for the same phone.
+HEAL_TICK_SEC = 5
+HEAL_BACKOFF_SEC = (5, 10, 20, 40, 60)   # per phone, while it stays away
+HEAL_LOCK_FILE = (os.path.join(tempfile.gettempdir(),
+                               f"adbconnect.{os.getuid()}.lock")
+                  if hasattr(os, "getuid") else "")
+
+
+def heal_backoff(fails):
+    return HEAL_BACKOFF_SEC[min(max(fails, 0), len(HEAL_BACKOFF_SEC) - 1)]
+
+
+def heal_key(row):
+    return norm_serial(row.get("serial")) or row.get("known_target") or ""
+
+
+def heal_plan(view, suspended, state, now):
+    """Rows whose wireless link should be restored now.
+
+    A phone qualifies when it has a known address but no live wireless link
+    - also while it sits on USB, so the cable can be pulled at any moment -
+    is not paused by the user and is not waiting out its backoff.
+    """
+    due = []
+    for r in view or ():
+        if r.get("net_target") or not r.get("known_target"):
+            continue
+        if r.get("state") == "unauthorized":
+            continue                    # needs the user's tap on the phone
+        if norm_serial(r.get("serial")) in suspended:
+            continue
+        _, next_at = state.get(heal_key(r), (0, 0.0))
+        if now >= next_at:
+            due.append(r)
+    return due
+
+
+def wireless_links_of(serial, devices, serials):
+    """Every live wireless transport of one phone (it can have several:
+    an ip:port link and adb's own mDNS link)."""
+    want = norm_serial(serial)
+    out = []
+    for d in devices or ():
+        t = d.get("serial", "")
+        if d.get("state") != "device" or not is_network_target(t):
+            continue
+        if t.upper().startswith(f"ADB-{want}-") \
+                or norm_serial((serials or {}).get(t)) == want:
+            out.append(t)
+    return out
+
+
+class heal_lock:
+    """Non-blocking share of the CLI's lock; True when this side holds it."""
+
+    def __enter__(self):
+        self.fd = None
+        if not HEAL_LOCK_FILE or IS_WINDOWS:
+            return True
+        try:
+            import fcntl
+            self.fd = os.open(HEAL_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False                # the watch service is on it
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+        return False
+
+
 def collect_state():
     """One snapshot of the world, already de-duplicated. Runs off the GUI thread."""
     devices = list_devices()
@@ -2912,6 +2992,9 @@ class Tray(QSystemTrayIcon):
             None, tr("معلومات الجهاز", "Device info"), text))
 
         self.update_release = None
+        self.serials = {}
+        self._heal_state = {}       # key -> (fails, next attempt time)
+        self._heal_notified = set() # keys whose loss the user was told about
         self.update_found.connect(self.on_update_found)
         self.restart_requested.connect(self.restart_app)
         self.menu = QMenu()
@@ -3187,6 +3270,71 @@ class Tray(QSystemTrayIcon):
                 pass
             time.sleep(max(3, int(S.get("poll_interval_sec"))))
 
+    def heal_loop(self):
+        time.sleep(HEAL_TICK_SEC)
+        while True:
+            try:
+                if S.get("auto_reconnect"):
+                    self.heal_pass()
+            except Exception as exc:          # never let healing die
+                log(f"heal: {exc!r}")
+            time.sleep(HEAL_TICK_SEC)
+
+    def heal_pass(self, now=None):
+        """One sweep: keep paused phones off, bring dropped links back."""
+        now = time.time() if now is None else now
+        view = list(self.view or [])
+        # read fresh, never from the last snapshot: a phone the user just
+        # reconnected must not be dropped again by a stale pause list
+        suspended = {norm_serial(x) for x in suspended_serials()}
+        devices = list(self.devices or [])
+        # 1) a phone the user paused stays off, even when adb re-attached it
+        #    by itself after a Wi-Fi rejoin or a reboot
+        for serial in suspended:
+            for t in wireless_links_of(serial, devices, self.serials):
+                sh(["adb", "disconnect", t], 6)
+                log(f"heal: kept paused {serial} off ({t})")
+        # 2) everything else that dropped comes back
+        changed = False
+        for r in heal_plan(view, suspended, self._heal_state, now):
+            key = heal_key(r)
+            with heal_lock() as mine:
+                if not mine:
+                    continue
+                ok, used, reason = self._attach(r["known_target"], r["serial"],
+                                                r["label"])
+                if not ok and r.get("usb_target"):
+                    ok, used, reason = self._heal_over_cable(r) or \
+                        (ok, used, reason)
+            if ok:
+                self._heal_state.pop(key, None)
+                log(f"heal: {r['label']} back on {used}")
+                if key in self._heal_notified:
+                    self._heal_notified.discard(key)
+                    notify(tr(f"عاد اتصال {r['label']}",
+                              f"{r['label']} reconnected"), used)
+                changed = True
+            else:
+                fails = self._heal_state.get(key, (0, 0.0))[0] + 1
+                wait = heal_backoff(fails - 1)      # 5 s after the first miss
+                self._heal_state[key] = (fails, now + wait)
+                log(f"heal: {r['label']} not back yet ({reason}); "
+                    f"retry in {wait}s")
+        if changed:
+            self.op_refresh.emit()
+
+    def _heal_over_cable(self, row):
+        """Wireless debugging went off (Android does that on a network
+        change) but the cable is still in: switch it back on and reconnect.
+        Never `adb tcpip` here - that restarts adbd on every retry."""
+        ident = norm_serial(row.get("serial"))
+        if not ident or not enable_wireless_debugging(row["usb_target"]):
+            return None
+        target = wait_for_mdns_target(ident)
+        if not target:
+            return None
+        return self._attach(target, ident, row.get("label", ""))
+
     def update_check_loop(self):
         time.sleep(20)
         while True:
@@ -3295,6 +3443,7 @@ class Tray(QSystemTrayIcon):
             self.pending_rebuild = True
             return
         self.devices = state["devices"]
+        self.serials = state.get("serials") or {}
         self.suspended = {norm_serial(s) for s in state["suspended"]}
         self.view = state["view"]
 
@@ -3343,6 +3492,13 @@ class Tray(QSystemTrayIcon):
             self.rebuild_device_items()
 
     def _loss_handler(self, serial, model, target):
+        if S.get("auto_reconnect"):
+            # no question asked: the heal loop is already bringing it back
+            self._heal_notified.add(norm_serial(serial) or target)
+            notify(tr(f"انقطع اتصال {model}", f"{model} disconnected"),
+                   tr("جارٍ إعادة الاتصال تلقائيًا...",
+                      "Reconnecting automatically..."))
+            return
         choice = actionable_notify(
             tr(f"انقطع اتصال {model}", f"{model} disconnected"),
             tr("هل تريد إعادة الاتصال؟", "Reconnect now?"),
@@ -3698,6 +3854,8 @@ class Tray(QSystemTrayIcon):
                 if r["online"] and r["net_target"]:
                     suspend_add(r["serial"] or device_serial(r["net_target"]))
                     dropped += 1
+            # `adb disconnect` with no target drops every network link,
+            # adb's own mDNS ones included
             sh(["adb", "disconnect"], 8)
             self.op_done.emit(
                 tr("فصل الاتصالات", "Disconnect all"),
@@ -3711,7 +3869,12 @@ class Tray(QSystemTrayIcon):
             ident = norm_serial(serial) or device_serial(target)
             label = self._label_for(target, ident)
             suspend_add(ident)
-            sh(["adb", "disconnect", target], 8)
+            # every wireless link of the phone, not just the one in the menu:
+            # with two links up, dropping one left the phone connected
+            links = set(wireless_links_of(ident, list_devices(),
+                                          self.serials)) | {target}
+            for t in links:
+                sh(["adb", "disconnect", t], 8)
             notify(tr("فصل مؤقت", "Disconnected"),
                    tr(f"{label} لن يعود تلقائيًا - أعده من القائمة",
                       f"{label} stays offline until you reconnect it here"))
@@ -3955,6 +4118,7 @@ def main():
         tray.show()
         state["tray"] = tray
         threading.Thread(target=tray.update_check_loop, daemon=True).start()
+        threading.Thread(target=tray.heal_loop, daemon=True).start()
         if S.get("show_dropzone"):
             QTimer_single(500, tray.ensure_dropzone)
         notify("ADB Wireless Manager v" + __version__,

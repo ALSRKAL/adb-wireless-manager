@@ -1,5 +1,5 @@
 # ==============================================================================
-#  ADB Wireless Manager - Windows CLI  v15.0.1
+#  ADB Wireless Manager - Windows CLI  v15.1.0
 #  connect / reconnect / list / disconnect / pair / watch / doctor /
 #  screen-off / screen-on / input / desktop / links
 #  Prefers Android 11+ wireless debugging over mDNS; the classic 'adb tcpip'
@@ -909,7 +909,7 @@ function Invoke-Doctor {
 
 function Show-Help {
     Write-Host @"
-ADB Wireless Manager v15.0.1 (Windows)
+ADB Wireless Manager v15.1.0 (Windows)
 
 Usage: .\scripts\adbconnect.ps1 [command] [-Port N] [-Retries N] [-NoScrcpy]
        [-LowLatency:$false] [-HidMode] [-Otg] [-Transport auto|usb|wifi]
