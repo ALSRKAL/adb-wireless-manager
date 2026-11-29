@@ -2389,6 +2389,69 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertIn("needs: verify", rel)
 
 
+# What adb printed on a real machine: the Note20's re-advertised mDNS link
+# carries a space ("... (2)._adb-tls-connect._tcp").
+ADB_L_SPACED = (
+    "List of devices attached\n"
+    "RZCN8017T9E            device usb:1-1 product:c2sxxx model:SM_N986B "
+    "device:c2s transport_id:1\n"
+    "192.168.0.4:46337      device product:e3quew model:SM_S928U1 "
+    "device:e3q transport_id:102\n"
+    "adb-R5CX15D4P7P-tuHpkT._adb-tls-connect._tcp device product:e3quew "
+    "model:SM_S928U1 device:e3q transport_id:101\n"
+    "adb-RZCN8017T9E-UECh2r (2)._adb-tls-connect._tcp device "
+    "product:c2sxxx model:SM_N986B device:c2s transport_id:3\n"
+    "\n")
+ADB_PLAIN_SPACED = (
+    "List of devices attached\n"
+    "RZCN8017T9E\tdevice\n"
+    "192.168.0.4:46337\tdevice\n"
+    "adb-R5CX15D4P7P-tuHpkT._adb-tls-connect._tcp\tdevice\n"
+    "adb-RZCN8017T9E-UECh2r (2)._adb-tls-connect._tcp\tdevice\n"
+    "ABC123\tunauthorized\n"
+    "\n")
+SPACED = "adb-RZCN8017T9E-UECh2r (2)._adb-tls-connect._tcp"
+
+
+class SpacedTransportNameTests(unittest.TestCase):
+    """A transport name with a space must stay one device, not two."""
+
+    def test_row_parser_keeps_the_whole_name(self):
+        row = adbtray.parse_adb_row(
+            SPACED + " device product:c2sxxx model:SM_N986B")
+        self.assertEqual(row[0], SPACED)
+        self.assertEqual(row[1], "device")
+        self.assertIn("model:SM_N986B", row[2])
+        self.assertEqual(adbtray.parse_adb_row("R5CX\tunauthorized")[:2],
+                         ("R5CX", "unauthorized"))
+        self.assertEqual(
+            adbtray.parse_adb_row("ZY22 no permissions (user in plugdev)")[1],
+            "no permissions")
+        self.assertIsNone(adbtray.parse_adb_row("List of devices attached"))
+        self.assertIsNone(adbtray.parse_adb_row(""))
+
+    def test_list_devices_reports_the_spaced_link_as_online(self):
+        with mock.patch.object(adbtray, "sh", return_value=ADB_L_SPACED):
+            devs = adbtray.list_devices()
+        by = {d["serial"]: d for d in devs}
+        self.assertEqual(len(devs), 4)
+        self.assertIn(SPACED, by)
+        self.assertEqual(by[SPACED]["state"], "device")
+        self.assertEqual(by[SPACED]["model"], "SM N986B")
+        self.assertFalse(by[SPACED]["usb"])
+        self.assertNotIn("adb-RZCN8017T9E-UECh2r", by)
+
+    def test_cli_and_windows_parity(self):
+        sh_src = _read("scripts", "adbconnect.sh")
+        self.assertIn("adb_rows", sh_src)
+        self.assertIn("ready_targets", sh_src)
+        # no device-list parser may split on blanks any more
+        self.assertNotIn("""awk 'NR>1 && $2=="device" {print $1}'""", sh_src)
+        ps_src = _read("scripts", "adbconnect.ps1")
+        self.assertIn("never at the first blank", ps_src)
+        self.assertNotIn("$p = $line -split '\\s+'", ps_src)
+
+
 class MenuLayoutTests(unittest.TestCase):
     """The tray menu is built from ordered data, not added ad hoc."""
 
@@ -2615,6 +2678,29 @@ printf '%s\n' v13.0.9 v13.0.10 v14.0.1 v9.9.9 latest v15.0.0-rc1 \
 """
         out = run_bash(script)
         self.assertEqual(out.stdout.strip(), "v14.0.1")
+
+    def test_spaced_transport_names_stay_whole(self):
+        script = sh_functions("adb_rows", "ready_targets", "usb_serials",
+                             "state_of", "device_label") + f"""
+LOG_FILE=/dev/null
+adbc() {{ if [[ "${{2:-}}" == -l ]]; then printf %s {_shq(ADB_L_SPACED)};
+          else printf %s {_shq(ADB_PLAIN_SPACED)}; fi; }}
+echo "READY:"; ready_targets
+echo "USB:"; usb_serials
+echo "STATE:$(state_of {_shq(SPACED)})"
+echo "LABEL:$(device_label {_shq(SPACED)})"
+"""
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.split("\n")
+        ready = lines[lines.index("READY:") + 1:lines.index("USB:")]
+        self.assertIn(SPACED, ready)
+        self.assertNotIn("adb-RZCN8017T9E-UECh2r", ready)
+        self.assertEqual(len(ready), 4)
+        usb = lines[lines.index("USB:") + 1:lines.index("USB:") + 3]
+        self.assertEqual(usb, ["RZCN8017T9E\tdevice", "ABC123\tunauthorized"])
+        self.assertIn("STATE:device", lines)
+        self.assertIn("LABEL:SM_N986B", lines)
 
     def test_failover_only_on_a_real_unplug(self):
         script = sh_functions("should_failover") + r"""

@@ -1,5 +1,5 @@
 # ==============================================================================
-#  ADB Wireless Manager - Windows CLI  v15.0.0
+#  ADB Wireless Manager - Windows CLI  v15.0.1
 #  connect / reconnect / list / disconnect / pair / watch / doctor /
 #  screen-off / screen-on / input / desktop / links
 #  Prefers Android 11+ wireless debugging over mDNS; the classic 'adb tcpip'
@@ -57,17 +57,20 @@ function Get-DeviceList {
     $rows = @()
     foreach ($line in ($out | Select-Object -Skip 1)) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        $p = $line -split '\s+'
-        if ($p.Count -lt 2) { continue }
-        $model = $p[0]
-        foreach ($tok in ($p | Select-Object -Skip 2)) {
+        # A name can hold a space ("adb-SERIAL-xyz (2)._adb-tls-connect._tcp"),
+        # so the row is cut at the state word, never at the first blank.
+        $m = [regex]::Match($line.TrimEnd(), '^(\S.*?)\s+(device|offline|unauthorized|bootloader|recovery|sideload|rescue|authorizing|connecting|host|unknown|no permissions)(?=\s|$)(.*)$')
+        if (-not $m.Success) { continue }
+        $serial = $m.Groups[1].Value
+        $model = $serial
+        foreach ($tok in ($m.Groups[3].Value -split '\s+')) {
             if ($tok -like 'model:*') {
                 $model = $tok.Substring(6).Replace('_', ' ')
             }
         }
-        $isUsb = ($p[0] -notmatch ':' -and $p[0] -notmatch '^adb-')
+        $isUsb = ($serial -notmatch ':' -and $serial -notmatch '^adb-')
         $rows += [pscustomobject]@{
-            Serial = $p[0]; State = $p[1]; Model = $model; Usb = $isUsb
+            Serial = $serial; State = $m.Groups[2].Value; Model = $model; Usb = $isUsb
         }
     }
     return $rows
@@ -906,7 +909,7 @@ function Invoke-Doctor {
 
 function Show-Help {
     Write-Host @"
-ADB Wireless Manager v15.0.0 (Windows)
+ADB Wireless Manager v15.0.1 (Windows)
 
 Usage: .\scripts\adbconnect.ps1 [command] [-Port N] [-Retries N] [-NoScrcpy]
        [-LowLatency:$false] [-HidMode] [-Otg] [-Transport auto|usb|wifi]

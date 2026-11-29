@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QMenu, QMessageBox, QProgressBar, QPushButton,
                              QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-__version__ = "15.0.0"
+__version__ = "15.0.1"
 REPO = "ALSRKAL/adb-wireless-manager"
 REPO_URL = f"https://github.com/{REPO}"
 
@@ -243,16 +243,37 @@ def actionable_notify(title, body, actions):
     return None
 
 
+# A transport name can contain spaces: adb names a re-advertised mDNS service
+# "adb-SERIAL-xyz (2)._adb-tls-connect._tcp". Splitting a row on blanks cut
+# that into a name and a bogus state, and the same phone showed up again as
+# an offline device. The state is a known word, so everything before it is
+# the name.
+ADB_STATES = ("device", "offline", "unauthorized", "bootloader", "recovery",
+              "sideload", "rescue", "authorizing", "connecting", "host",
+              "unknown", "no permissions")
+_ADB_ROW = re.compile(r"^(?P<serial>\S.*?)\s+(?P<state>"
+                      + "|".join(re.escape(s) for s in ADB_STATES)
+                      + r")(?=\s|$)(?P<rest>.*)$")
+
+
+def parse_adb_row(line):
+    """(serial, state, extra tokens) of one `adb devices [-l]` row, or None."""
+    m = _ADB_ROW.match(line.rstrip())
+    if not m or line.startswith("List of devices"):
+        return None
+    return m.group("serial"), m.group("state"), m.group("rest").split()
+
+
 def list_devices():
     out = sh(["adb", "devices", "-l"])
     devs = []
     for line in out.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) < 2 or parts[0] in ("List",):
+        row = parse_adb_row(line)
+        if row is None:
             continue
-        serial, state = parts[0], parts[1]
+        serial, state, extra = row
         model = serial
-        for p in parts[2:]:
+        for p in extra:
             if p.startswith("model:"):
                 model = p[6:].replace("_", " ")
         devs.append({
