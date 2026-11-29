@@ -25,14 +25,14 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Tag matches the version; extract release notes
         if: github.event_name == 'push'
         run: python3 tests/check_release.py "$GITHUB_REF_NAME" > release_notes.md
       - name: Dry run - placeholder release notes
         if: github.event_name != 'push'
         run: echo 'Dry run - no release is published.' > release_notes.md
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: release_notes.md
@@ -54,8 +54,8 @@ jobs:
             ext: ''
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       # Install from requirements.txt so the binary gets the same pins as a
@@ -91,18 +91,18 @@ jobs:
       # reviewer can install and inspect it without any release existing.
       - name: Upload dry-run binaries
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dry-run-${{ matrix.name }}
           path: dist/${{ matrix.name }}${{ matrix.ext }}
           if-no-files-found: error
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: github.event_name == 'push'
         with:
           name: release-notes
       - name: Attach to release
         if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/${{ matrix.name }}${{ matrix.ext }}
           fail_on_unmatched_files: true
