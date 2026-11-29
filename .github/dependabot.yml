@@ -1,0 +1,12 @@
+# Keeps the workflow actions and the Python pins current; each update arrives
+# as a pull request that CI checks before anything is merged.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly

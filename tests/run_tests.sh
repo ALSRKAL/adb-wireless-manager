@@ -59,6 +59,13 @@ else
     skip "pwsh not installed - CI will still run it"
 fi
 
+title "Release gate"
+if python3 tests/check_release.py 2>/dev/null; then
+    ok "one version everywhere, changelog entry present"
+else
+    bad "release gate - run: python3 tests/check_release.py"
+fi
+
 title "Unit tests (core logic)"
 if python3 tests/test_core.py >"$UNIT_LOG" 2>&1; then
     ok "unittest: $(grep -c '^ok\| ok$' "$UNIT_LOG" 2>/dev/null || echo 'all') tests passed"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  ADB Wireless Manager - POSIX CLI
-#  Commands: connect / reconnect / pair / watch / list / disconnect / doctor
+#  Commands: connect / reconnect / pair / watch / list / disconnect / doctor /
+#            screen-off / screen-on / input / desktop / links
 #  Prefers Android 11+ wireless debugging over mDNS and falls back to classic
 #  tcpip only when that is unavailable, because tcpip restarts adbd and
 #  switches the phone's Wireless-debugging toggle off.
@@ -11,8 +12,12 @@
 set -uo pipefail
 IFS=$'\n\t'
 
-readonly VERSION="14.1.0"
+readonly VERSION="15.0.0"
 readonly SCRIPT_NAME="${0##*/}"
+# absolute path, so a detached failover supervisor can re-run this script
+_SP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)
+readonly SCRIPT_PATH="${_SP_DIR:-.}/${BASH_SOURCE[0]##*/}"
+unset _SP_DIR
 
 # ------------------------------------------------------------------------------
 # 1) CENTRAL CONFIG  (single source of truth - override via config file or env)
@@ -39,7 +44,18 @@ TCPIP_SETTLE="${ADBC_TCPIP_SETTLE:-3}"         # sleep after `adb tcpip`
 MDNS_WAIT="${ADBC_MDNS_WAIT:-20}"              # seconds to await an mDNS advert
 WIRELESS_SDK=30                                # Android 11: adb_wifi_enabled
 AUTO_SCRCPY="${ADBC_AUTO_SCRCPY:-true}"        # launch scrcpy on success
+LOW_LATENCY="${ADBC_LOW_LATENCY:-true}"        # smallest practical mirror delay
+HID_MODE="${ADBC_HID_MODE:-false}"             # keyboard as a real HID device (UHID)
 SCRCPY_ARGS="${ADBC_SCRCPY_ARGS:-}"            # extra scrcpy flags
+TRANSPORT="${ADBC_TRANSPORT:-auto}"            # video link: auto | usb | wifi
+FAILOVER="${ADBC_FAILOVER:-true}"              # USB video moves to Wi-Fi on unplug
+DESKTOP_SIZE="${ADBC_DESKTOP_SIZE:-1920x1080}" # virtual display WxH
+DESKTOP_DPI="${ADBC_DESKTOP_DPI:-160}"         # virtual display density
+DEX_PROFILE="${ADBC_DEX_PROFILE:-true}"        # DeX-style mouse/IME/app handling
+CAPTURE_DEVICE="${ADBC_CAPTURE_DEVICE:-auto}"  # HDMI capture card (/dev/videoN)
+CAPTURE_SIZE="${ADBC_CAPTURE_SIZE:-1920x1080}" # capture resolution
+CAPTURE_FPS="${ADBC_CAPTURE_FPS:-60}"          # capture frame rate
+readonly HDMI_TITLE="AWM DeX HDMI"
 WATCH_INTERVAL="${ADBC_WATCH_INTERVAL:-20}"    # --watch poll seconds
 PREFER_IFACES="${ADBC_PREFER_IFACES:-wlan,wifi,eth,ap}"
 LOG_FILE="${ADBC_LOG_FILE:-/tmp/adbconnect.log}"
@@ -47,6 +63,10 @@ LOG_MAX_KB="${ADBC_LOG_MAX_KB:-512}"
 LANG_CODE="${ADBC_LANG:-auto}"                 # ar | en | auto
 VERBOSE=false
 QUIET=false
+NOTIFY=false                                # --notify: desktop notifications
+LINK_USB=""; LINK_WIFI=""; LINK_PICK=""     # filled by resolve_links
+SCRCPY_ARGV=()                              # filled by build_scrcpy_argv
+HDMI_ARGV=()                                # filled by hdmi_viewer_argv
 
 # shellcheck source=/dev/null
 [[ -r "$CONFIG_FILE" ]] && source "$CONFIG_FILE"
@@ -57,13 +77,23 @@ load_json_settings() {
     [[ -r "$SETTINGS_FILE" ]] || return 0
     local out
     out=$(python3 - "$SETTINGS_FILE" <<'PY' 2>/dev/null
-import json, sys
+import json, shlex, sys
 mapping = {"watch_interval_sec": "WATCH_INTERVAL",
            "start_port": "START_PORT",
            "max_retries": "MAX_RETRIES",
            "connect_timeout_sec": "CONNECT_TIMEOUT",
            "auto_scrcpy": "AUTO_SCRCPY",
-           "scrcpy_args": "SCRCPY_ARGS"}
+           "low_latency": "LOW_LATENCY",
+           "hid_mode": "HID_MODE",
+           "scrcpy_args": "SCRCPY_ARGS",
+           "transport": "TRANSPORT",
+           "failover": "FAILOVER",
+           "desktop_size": "DESKTOP_SIZE",
+           "desktop_dpi": "DESKTOP_DPI",
+           "dex_profile": "DEX_PROFILE",
+           "capture_device": "CAPTURE_DEVICE",
+           "capture_size": "CAPTURE_SIZE",
+           "capture_fps": "CAPTURE_FPS"}
 try:
     d = json.load(open(sys.argv[1]))
 except Exception:
@@ -73,7 +103,8 @@ for k, var in mapping.items():
         v = d[k]
         if isinstance(v, bool):
             v = "true" if v else "false"
-        print(f'{var}="{v}"')
+        # shell-quoted: a value from the file can never run as code
+        print(f"{var}={shlex.quote(str(v))}")
 PY
 )
     [[ -n "$out" ]] && eval "$out"
@@ -135,6 +166,48 @@ declare -A T_AR=(
   [screen_already]="الشاشة طافية بالفعل: %s"
   [screen_on_ok]="تم تشغيل شاشة %s"
   [screen_fail]="تعذر تشغيل شاشة %s - تحقق من الاتصال"
+  [input_on]="وضع الإدخال فقط: ماوس وكيبورد للجهاز بلا شاشة (%s)"
+  [input_on_hint]="Alt أو Super يحرر الماوس، والنقر على نافذة AWM input الصغيرة يعيد التقاطه، وCtrl+Alt+K يوقف وضع الإدخال. داخل الهاتف: Alt الأيسر وزر ويندوز وأزرار الوسائط محجوزة — استخدم Alt الأيمن."
+  [input_off]="رجع التحكم للكمبيوتر - أُغلق وضع الإدخال."
+  [input_pick]="حدد الجهاز أو أبقِ جهازًا واحدًا متصلًا أو استخدم ADBC_INPUT_TARGET."
+  [input_old]="وضع الإدخال فقط يحتاج scrcpy 2.4 أو أحدث."
+  [input_otg]="وضع OTG عبر USB: الكيبورد والماوس كجهاز حقيقي (%s)"
+  [input_otg_off]="تم إغلاق وضع OTG."
+  [via_usb_dual]="الفيديو عبر USB (%s) - الاتصال اللاسلكي %s يبقى قائمًا احتياطًا عند فصل الكابل."
+  [via_usb]="الفيديو عبر USB (%s)."
+  [via_wifi]="الفيديو عبر الاتصال اللاسلكي (%s)."
+  [transport_missing]="النقل المفروض '%s' غير متاح للجهاز %s - تحقق من الكابل أو الاتصال اللاسلكي أو غيّر ADBC_TRANSPORT / --transport."
+  [transport_bad]="قيمة نقل غير معروفة '%s' - استخدم auto أو usb أو wifi."
+  [failover]="فُصل كابل %s - نقل العرض إلى الاتصال اللاسلكي %s..."
+  [failover_none]="فُصل الكابل ولا يوجد اتصال لاسلكي حي (%s) - توقف العرض."
+  [links_row]="%s  |  USB: %s  |  لاسلكي: %s  ->  الفيديو: %s (%s)"
+  [desktop_on]="شاشة افتراضية %s على %s (شاشة مستقلة، وشاشة الهاتف تبقى كما هي)."
+  [desktop_old]="الشاشة الافتراضية تحتاج scrcpy 3.0 أو أحدث."
+  [desktop_bad]="مقاس شاشة غير صالح '%s' - استخدم WxH بين 320 و7680 وكثافة DPI بين 72 و640، مثال: 1920x1080/160"
+  [desktop_conflict]="الخيار %s في ADBC_SCRCPY_ARGS لا يتوافق مع الشاشة الافتراضية - أزله ثم أعد المحاولة."
+  [desktop_run]="الشاشة الافتراضية تعمل بالفعل لهذا الجهاز (%s)."
+  [desktop_user]="تُستخدم قيمة --new-display الموجودة في ADBC_SCRCPY_ARGS."
+  [desktop_pick]="حدد الجهاز أو أبقِ جهازًا واحدًا متصلًا."
+  [desktop_failed]="لم تظهر الشاشة الافتراضية - خطأ scrcpy: %s"
+  [upd_check]="التحقق من آخر إصدار على GitHub..."
+  [upd_latest]="لديك أحدث إصدار (%s)."
+  [upd_done]="تم التحديث من %s إلى %s. أعد تشغيل الأيقونة لتطبيقه عليها."
+  [upd_nogit]="هذه النسخة ليست مستنسخة عبر git - نزّل الإصدار الجديد من صفحة الإصدارات على GitHub."
+  [upd_dirty]="في النسخة تعديلات محلية - احفظها أو تراجع عنها ثم أعد المحاولة."
+  [upd_branch]="النسخة ليست على الفرع main - انتقل إليه ثم أعد المحاولة."
+  [upd_fetch]="تعذر الوصول إلى GitHub - تحقق من الإنترنت."
+  [upd_diverged]="النسخة المحلية تختلف عن الإصدار - حدّثها يدويًا عبر git."
+  [hdmi_card]="بطاقة الالتقاط: %s"
+  [hdmi_nocard]="لم يُعثر على بطاقة التقاط HDMI. أجهزة الفيديو الموجودة: %s - وصّل البطاقة، أو حدّدها بـ ADBC_CAPTURE_DEVICE=/dev/videoN"
+  [hdmi_viewer_failed]="لم تبدأ صورة بطاقة الالتقاط: %s"
+  [hdmi_on]="DeX عبر HDMI يعمل على %s: الصورة في نافذة AWM DeX HDMI. انقر نافذة الإدخال الصغيرة لإرسال الماوس والكيبورد إلى DeX، وAlt يحررهما. شغّل dex-hdmi مجددًا للإيقاف."
+  [hdmi_noinput]="الصورة فقط: لا يوجد هاتف متصل عبر adb (أو scrcpy أقدم من 2.4)، فلا ماوس ولا كيبورد ولا صوت من اللابتوب."
+  [hdmi_off]="أُغلق DeX عبر HDMI."
+  [desktop_noid]="لم تظهر الشاشة الافتراضية في الوقت المحدد - راجع السجل: %s"
+  [dex_absent]="لا يعمل DeX على هذه الشاشة: إصدار One UI في هذا الهاتف لا يشغّل DeX على الشاشات الافتراضية (يعمل على One UI 9). شغّل التطبيقات بخيار --start-app."
+  [dex_freeform]="DeX جاهز: التطبيقات تفتح في نوافذ قابلة لتغيير الحجم (الشاشة %s)."
+  [dex_nofreeform]="تعذر ضبط وضع النوافذ للشاشة %s (نسخة أندرويد هذه قد لا تدعمه) - ستفتح التطبيقات بملء الشاشة."
+  [desktop_hint]="على هواتف سامسونج يظهر DeX تلقائيًا: النقر الأيمن = قائمة السياق، وShift+نقر أيمن = رجوع، وإغلاق النافذة ينقل التطبيقات إلى الهاتف."
   [summary]="الخلاصة"
   [none_conn]="لا توجد اتصالات لاسلكية حالياً."
   [cache_empty]="لا توجد أجهزة محفوظة. وصّل الجهاز بـ USB ونفّذ السكربت مرة واحدة."
@@ -190,6 +263,48 @@ declare -A T_EN=(
   [screen_already]="Screen already off: %s"
   [screen_on_ok]="Screen on: %s"
   [screen_fail]="Could not turn screen on for %s - check the connection"
+  [input_on]="Input-only mode: mouse and keyboard on the phone, no screen (%s)"
+  [input_on_hint]="Alt or Super frees the mouse; click the small AWM input window to re-capture it; Ctrl+Alt+K stops input mode. On the phone, left Alt/Super and media keys are reserved - use right Alt."
+  [input_off]="Control is back on the computer - input mode closed."
+  [input_pick]="Name a device, keep exactly one connected, or set ADBC_INPUT_TARGET."
+  [input_old]="Input-only mode needs scrcpy 2.4 or newer."
+  [input_otg]="OTG mode over USB: real keyboard and mouse device (%s)"
+  [input_otg_off]="OTG mode closed."
+  [via_usb_dual]="Video over USB (%s) - wireless link %s stays connected as the fallback for when the cable is pulled."
+  [via_usb]="Video over USB (%s)."
+  [via_wifi]="Video over the wireless link (%s)."
+  [transport_missing]="Forced transport '%s' is not available for %s - check the cable or the wireless link, or change ADBC_TRANSPORT / --transport."
+  [transport_bad]="Unknown transport '%s' - use auto, usb or wifi."
+  [failover]="Cable of %s unplugged - moving the video to the wireless link %s..."
+  [failover_none]="Cable unplugged and no live wireless link (%s) - video stopped."
+  [links_row]="%s  |  USB: %s  |  Wi-Fi: %s  ->  video: %s (%s)"
+  [desktop_on]="Virtual display %s on %s (a separate screen; the phone screen stays as it is)."
+  [desktop_old]="The virtual display needs scrcpy 3.0 or newer."
+  [desktop_bad]="Invalid display size '%s' - use WxH within 320-7680 and a DPI of 72-640, e.g. 1920x1080/160"
+  [desktop_conflict]="%s in ADBC_SCRCPY_ARGS cannot be combined with a virtual display - remove it and retry."
+  [desktop_run]="A virtual display is already open for this device (%s)."
+  [desktop_user]="Using the --new-display value from ADBC_SCRCPY_ARGS."
+  [desktop_pick]="Name a device or keep exactly one connected."
+  [desktop_failed]="The virtual display did not appear - scrcpy error: %s"
+  [upd_check]="Checking GitHub for the newest release..."
+  [upd_latest]="You have the latest version (%s)."
+  [upd_done]="Updated from %s to %s. Restart the tray to apply it there."
+  [upd_nogit]="This copy is not a git clone - download the new release from the GitHub releases page."
+  [upd_dirty]="This copy has local edits - commit or revert them, then retry."
+  [upd_branch]="This copy is not on the main branch - switch to it, then retry."
+  [upd_fetch]="Could not reach GitHub - check the internet connection."
+  [upd_diverged]="This copy has diverged from the release - update it by hand with git."
+  [hdmi_card]="Capture card: %s"
+  [hdmi_nocard]="No HDMI capture card found. Video devices: %s - plug the card in, or name it with ADBC_CAPTURE_DEVICE=/dev/videoN"
+  [hdmi_viewer_failed]="The capture card picture did not start: %s"
+  [hdmi_on]="DeX over HDMI is running on %s: the picture is in the AWM DeX HDMI window. Click the small input pad to send mouse and keyboard to DeX; Alt releases them. Run dex-hdmi again to stop."
+  [hdmi_noinput]="Picture only: no phone over adb (or scrcpy older than 2.4), so no laptop mouse, keyboard or sound."
+  [hdmi_off]="DeX over HDMI closed."
+  [desktop_noid]="The virtual display did not show up in time - see the log: %s"
+  [dex_absent]="No DeX on this display: this phone's One UI does not start DeX on virtual displays (it works on One UI 9). Start apps with --start-app."
+  [dex_freeform]="DeX ready: apps open in resizable windows (display %s)."
+  [dex_nofreeform]="Window mode could not be set for display %s (this Android version may lack it) - apps will open full screen."
+  [desktop_hint]="On Samsung phones DeX takes over by itself: right click = context menu, Shift+right click = Back, closing the window moves the apps to the phone."
   [summary]="Summary"
   [none_conn]="No wireless connections right now."
   [cache_empty]="No saved devices. Plug in USB and run once."
@@ -240,6 +355,15 @@ log() { # log <INFO|OK|WARN|ERR|DEBUG> <message>
         DEBUG) color="$DIM";    icon="[ .. ]" ;;
     esac
     printf '[%s] [%-5s] %s\n' "$(date '+%H:%M:%S')" "$lvl" "$msg" >>"$LOG_FILE"
+    # launched from the app menu there is no terminal to read: results and
+    # errors go to a desktop notification as well (opt-in, never the watch
+    # loop, which would flood the desktop)
+    if [[ "$NOTIFY" == true && ( "$lvl" == ERR || "$lvl" == OK ) ]] \
+            && have notify-send; then
+        notify-send -a "ADB Wireless" \
+            -u "$([[ $lvl == ERR ]] && echo critical || echo normal)" \
+            "ADB Wireless" "$msg" >/dev/null 2>&1 9>&- &
+    fi
     [[ "$lvl" == "DEBUG" && "$VERBOSE" != true ]] && return 0
     [[ "$QUIET" == true && "$lvl" != "ERR" ]] && return 0
     printf '   %s%s %s%s\n' "$color" "$icon" "$msg" "$NC"
@@ -264,7 +388,9 @@ run_to() { # run_to <seconds> <cmd...>  (portable timeout)
 
 adbc() { command adb "$@" 9>&-; }
 
-adbq() { run_to "$SHELL_TIMEOUT" adb "$@" 2>>"$LOG_FILE"; }
+# stdin is closed: `adb shell` forwards stdin to the phone, and inside a
+# `while read` loop it would swallow the rest of the list being read.
+adbq() { run_to "$SHELL_TIMEOUT" adb "$@" 2>>"$LOG_FILE" </dev/null; }
 
 port_busy() { # host-side only
     local p="$1"
@@ -548,41 +674,785 @@ connect_target() { # expected_serial ip port -> 0 on verified success
     return 1
 }
 
+# ------------------------------------------------------------------------------
+# 7b) DUAL TRANSPORT: one phone, two adb links (USB + wireless) at once.
+#     The wireless link is never dropped when the cable is up; video goes over
+#     whichever link the policy picks (USB by default: <5 ms against a 45 ms
+#     average / 122 ms peak measured over Wi-Fi), and the wireless link stays
+#     connected as the fallback for when the cable is pulled.
+# ------------------------------------------------------------------------------
+is_net_transport() { # target -> 0 for a wireless adb transport name
+    [[ "$1" == *:* || "$1" == *_adb-tls-* ]]
+}
+
+valid_transport_mode() { # mode -> 0 for auto | usb | wifi
+    [[ "$1" == auto || "$1" == usb || "$1" == wifi ]]
+}
+
+pick_transport() { # mode usb wifi -> the link video should use (pure)
+    #   auto : USB when the cable is up, else wireless, else nothing
+    #   usb  : USB only  - a forced choice never falls back silently
+    #   wifi : wireless only
+    local mode="${1:-auto}" usb="${2:-}" wifi="${3:-}"
+    case "$mode" in
+        usb)  [[ -n "$usb" ]] && { printf '%s' "$usb"; return 0; } ;;
+        wifi) [[ -n "$wifi" ]] && { printf '%s' "$wifi"; return 0; } ;;
+        *)
+            if [[ -n "$usb" ]]; then printf '%s' "$usb"; return 0; fi
+            if [[ -n "$wifi" ]]; then printf '%s' "$wifi"; return 0; fi
+            ;;
+    esac
+    return 1
+}
+
+device_links() { # target -> "usb<TAB>wifi" of the same physical phone
+    # Both links of one phone answer with the same ro.serialno. Only links in
+    # state "device" count, so an unplugged cable or an offline wireless
+    # transport left behind by a stale mDNS advert is never picked.
+    local target="$1" hw t s usb="" wifi=""
+    if is_ready "$target"; then
+        if is_net_transport "$target"; then wifi="$target"; else usb="$target"; fi
+    fi
+    hw=$(serial_of_target "$target")
+    if [[ -n "$hw" ]]; then
+        while IFS= read -r t; do
+            [[ -z "$t" || "$t" == "$target" ]] && continue
+            if is_net_transport "$t"; then
+                [[ -n "$wifi" ]] && continue
+            else
+                [[ -n "$usb" ]] && continue
+            fi
+            s=$(serial_of_target "$t")
+            [[ "$s" == "$hw" ]] || continue
+            if is_net_transport "$t"; then wifi="$t"; else usb="$t"; fi
+        done < <(adbc devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+    fi
+    printf '%s\t%s' "$usb" "$wifi"
+}
+
+resolve_links() { # target -> sets LINK_USB LINK_WIFI LINK_PICK (no subshell)
+    # 1 only when a forced transport (usb|wifi) is not available.
+    local links
+    links=$(device_links "$1")
+    LINK_USB="${links%%$'\t'*}"
+    LINK_WIFI="${links#*$'\t'}"
+    if LINK_PICK=$(pick_transport "$TRANSPORT" "$LINK_USB" "$LINK_WIFI"); then
+        return 0
+    fi
+    if [[ "$TRANSPORT" == auto ]]; then
+        # the phone does not answer the link query: keep the old behaviour
+        # and hand the target to scrcpy unchanged, which reports the error
+        LINK_PICK="$1"
+        return 0
+    fi
+    log ERR "$(t transport_missing "$TRANSPORT" "$1")"
+    return 1
+}
+
+log_transport() { # report which link carries the video (uses LINK_*)
+    if [[ -n "$LINK_USB" && "$LINK_PICK" == "$LINK_USB" ]]; then
+        if [[ -n "$LINK_WIFI" ]]; then
+            log INFO "$(t via_usb_dual "$LINK_USB" "$LINK_WIFI")"
+        else
+            log INFO "$(t via_usb "$LINK_USB")"
+        fi
+    elif is_net_transport "$LINK_PICK"; then
+        log INFO "$(t via_wifi "$LINK_PICK")"
+    else
+        log INFO "$(t via_usb "$LINK_PICK")"
+    fi
+}
+
+prefer_usb_target() { # target - USB serial of the same phone when the cable is up
+    # scrcpy over the cable is steadier and faster than over Wi-Fi: when a
+    # wireless target is asked for but the same phone also answers on USB,
+    # use the USB transport instead. The wireless link is left connected.
+    local target="$1" links usb
+    is_net_transport "$target" || { printf '%s' "$target"; return 0; }
+    links=$(device_links "$target")
+    usb="${links%%$'\t'*}"
+    printf '%s' "${usb:-$target}"
+}
+
+low_latency_flags() { # target - scrcpy flags for the smallest practical delay
+    # A 120 Hz phone feed overruns a laptop CPU, the renderer falls behind
+    # and the picture drifts: cap at 60 fps, trim the audio buffer (video
+    # playback is clocked to audio) and give the encoder bitrate headroom.
+    # Flags the user set themselves always win.
+    [[ "$LOW_LATENCY" == true ]] || return 0
+    local t="$1" args=" ${SCRCPY_ARGS:-} " major
+    major=$(scrcpy --version 2>/dev/null 9>&- | awk 'NR==1 {print $2}' \
+        | cut -d. -f1)
+    [[ "$major" =~ ^[0-9]+$ ]] || major=99
+    if (( major >= 2 )); then
+        [[ "$args" == *"--max-fps"* ]] || printf '%s ' "--max-fps=60"
+        [[ "$args" == *"--audio-buffer"* ]] || printf '%s ' "--audio-buffer=20"
+    fi
+    if [[ "$t" == *:* ]]; then
+        [[ "$args" == *"--video-bit-rate"* || "$args" == *" -b "* ]] \
+            || printf '%s ' "--video-bit-rate=12M"
+    else
+        [[ "$args" == *"--video-bit-rate"* || "$args" == *" -b "* ]] \
+            || printf '%s ' "--video-bit-rate=24M"
+    fi
+}
+
+scrcpy_at_least() { # major minor - true when the local scrcpy is >= that
+    scrcpy --version 2>/dev/null 9>&- | awk -v maj="$1" -v min="$2" 'NR==1 {
+        split($2, v, ".")
+        exit ((v[1] > maj) || (v[1] == maj && v[2] >= min)) ? 0 : 1
+    }'
+}
+
+bg() { # command... - run fully detached from this terminal
+    # Own session (setsid) on top of nohup, so neither closing the terminal
+    # nor the parent process group going away ever kills a mirror or an
+    # input session. fd 9 (the lock) is closed in the child too.
+    if have setsid; then
+        setsid nohup "$@" >>"$LOG_FILE" 2>&1 9>&- </dev/null & disown
+    else
+        nohup "$@" >>"$LOG_FILE" 2>&1 9>&- </dev/null & disown
+    fi
+}
+
+hid_flags() { # target - UHID keyboard, as if plugged in by cable
+    # UHID simulates a real USB keyboard on the phone (scrcpy 2.4+),
+    # exactly like an OTG cable. The mouse is left untouched on purpose:
+    # scrcpy's default (sdk) keeps the pointer free on the computer,
+    # never captured, and a click inside the mirror window works like a
+    # touch - exactly like plain scrcpy. For a real mouse on the phone
+    # use: adbconnect.sh input. Flags the user set themselves win.
+    [[ "$HID_MODE" == true ]] || return 0
+    local args=" ${SCRCPY_ARGS:-} "
+    [[ "$args" == *"--otg"* ]] && return 0
+    scrcpy_at_least 2 4 || return 0
+    [[ "$args" == *"--keyboard"* || "$args" == *" -K "* ]] \
+        || printf '%s ' "--keyboard=uhid"
+}
+
+# ------------------------------------------------------------------------------
+# 7c) SCRCPY SESSIONS: one argv builder for every mode, one session of each
+#     kind per PHYSICAL phone (its USB and wireless names count as one).
+#     Kinds: mirror | input (--no-video) | desktop (--new-display).
+# ------------------------------------------------------------------------------
+rows_for_targets() { # target... ; stdin "pid command" -> rows whose -s matches
+    # Exact token match on the value after -s, so 10.0.0.1:5555 never
+    # matches a session for 10.0.0.1:55551. Empty names are ignored.
+    awk -v list="$(printf '%s ' "$@")" '
+        BEGIN { n = split(list, a, " ")
+                for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]] = 1 }
+        { for (i = 2; i < NF; i++)
+              if ($i == "-s" && ($(i + 1) in want)) { print; next } }'
+}
+
+session_kind_filter() { # "kind..." ; stdin rows -> only rows of those kinds
+    awk -v kinds=" $1 " '
+        { d = 0; v = 0
+          for (i = 2; i <= NF; i++) {
+              if ($i ~ /^--new-display(=|$)/) d = 1
+              if ($i == "--no-video") v = 1
+          }
+          k = d ? "desktop" : (v ? "input" : "mirror")
+          if (index(kinds, " " k " ")) print }'
+}
+
+phone_sessions() { # "kinds" - sessions of the phone in LINK_* (any name)
+    scrcpy_session_rows \
+        | rows_for_targets "$LINK_USB" "$LINK_WIFI" "$LINK_PICK" \
+        | session_kind_filter "$1"
+}
+
+user_has_option() { # name ; SCRCPY_ARGS holds --name or --name=value
+    local a
+    local -a user=()
+    IFS=' ' read -r -a user <<<"$SCRCPY_ARGS"
+    for a in "${user[@]}"; do
+        [[ "${a%%=*}" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+display_spec() { # size dpi -> "WxH/DPI" for --new-display, 1 when invalid
+    # scrcpy does not validate this string itself (it fails later, on the
+    # phone), so it is checked here: 320-7680 px per side, 72-640 dpi.
+    local size="$1" dpi="$2" w h
+    [[ "$size" =~ ^([0-9]{3,5})x([0-9]{3,5})$ ]] || return 1
+    w=$((10#${BASH_REMATCH[1]})); h=$((10#${BASH_REMATCH[2]}))
+    [[ "$dpi" =~ ^[0-9]{2,3}$ ]] || return 1
+    dpi=$((10#$dpi))
+    if (( w < 320 || w > 7680 || h < 320 || h > 7680 )); then return 1; fi
+    if (( dpi < 72 || dpi > 640 )); then return 1; fi
+    printf '%sx%s/%s' "$w" "$h" "$dpi"
+}
+
+desktop_conflict() { # user-args -> first flag that cannot go with --new-display
+    # Verified against scrcpy 3.3.3: --display-id and --no-video are refused
+    # next to --new-display; --otg has no video at all; a camera source has
+    # no display to create.
+    local a
+    local -a user=()
+    IFS=' ' read -r -a user <<<"${1:-}"
+    for a in "${user[@]}"; do
+        case "$a" in
+            --display-id|--display-id=*|--no-video|--otg|--video-source=camera)
+                printf '%s' "$a"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+dex_flags() { # - DeX-style flags for a virtual display, minus the user's own
+    # Verified live on an SM-S928U1 (One UI 9): Samsung DeX ships inside
+    # One UI Home and takes over any virtual display by itself, freeform
+    # windows included. These flags make the laptop side behave like DeX:
+    #   right click goes to the phone (DeX context menus); Shift+right
+    #   click stays BACK, Shift+middle HOME          scrcpy 2.5+
+    #   closing the window moves apps to the phone   scrcpy 3.1+
+    #   the on-screen keyboard opens on the desktop  scrcpy 3.2+
+    [[ "$DEX_PROFILE" == true ]] || return 0
+    user_has_option --mouse-bind || printf '%s ' "--mouse-bind=++++:bhsn"
+    if scrcpy_at_least 3 1 && ! user_has_option --no-vd-destroy-content; then
+        printf '%s ' "--no-vd-destroy-content"
+    fi
+    if scrcpy_at_least 3 2 && ! user_has_option --display-ime-policy; then
+        printf '%s ' "--display-ime-policy=local"
+    fi
+}
+
+scrcpy_display_ids() { # target -> ids of the displays scrcpy created there
+    # Android 13 indents these lines, Android 17 does not: accept both
+    adbq -s "$1" shell cmd display get-displays 2>/dev/null \
+        | sed -n 's/^[[:space:]]*Display id \([0-9][0-9]*\): DisplayInfo{"scrcpy".*/\1/p'
+}
+
+new_display_id() { # "ids before" "ids after" -> newest id only in after (pure)
+    awk -v b="$1" '
+        BEGIN { n = split(b, x, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) if (x[i] != "") old[x[i]] = 1 }
+        $1 ~ /^[0-9]+$/ && !($1 in old) && (!found || $1 + 0 > best + 0) {
+            best = $1; found = 1 }
+        END { if (found) print best; else exit 1 }' <<<"$2"
+}
+
+log_size() { wc -c <"$LOG_FILE" 2>/dev/null | tr -dc '0-9'; }
+
+first_scrcpy_error() { # [byte offset] -> first "ERROR:" line logged since
+    # the first one names the cause; later ones are its consequences
+    tail -c +"$(( ${1:-0} + 1 ))" "$LOG_FILE" 2>/dev/null \
+        | grep -E '^ERROR: ' | head -n 1 | cut -c8-
+}
+
+dex_on_display() { # display-id ; stdin `dumpsys activity activities` (pure)
+    # 0 when Samsung's DeX launcher runs on that display. One UI 9 starts it
+    # on any virtual display; older One UI (5.1 tested) leaves it black.
+    awk -v d="$1" '
+        /^Display #[0-9]+/ { split($2, a, "#"); on = (a[2] + 0 == d + 0) }
+        on && /dexservice/ { hit = 1 }
+        END { exit hit ? 0 : 1 }'
+}
+
+finish_desktop() { # target ids-before log-offset - verify, make it DeX-like
+    # scrcpy runs detached, so its failures (server push, encoder, refused
+    # flags) never reach this terminal by themselves: wait for the display
+    # to appear on the phone and report the scrcpy error when it does not.
+    # Samsung starts DeX on the new display, but the display is created in
+    # fullscreen windowing mode, so every app opened from the DeX taskbar
+    # filled the screen - unlike DeX on a real monitor. Freeform (5) makes
+    # them open as resizable windows. Runtime state of this display only:
+    # no phone setting is changed.
+    local target="$1" before="$2" mark="${3:-0}" id="" i mode err
+    for ((i = 0; i < 24; i++)); do          # up to ~12 s
+        id=$(new_display_id "$before" "$(scrcpy_display_ids "$target")") \
+            && break
+        # scrcpy already gone: no point waiting out the timeout
+        if (( i >= 2 )) && [[ -z "$(scrcpy_session_rows \
+                | rows_for_targets "$target" \
+                | session_kind_filter desktop)" ]]; then
+            break
+        fi
+        sleep 0.5
+    done
+    if [[ -z "$id" ]]; then
+        err=$(first_scrcpy_error "$mark")
+        if [[ -n "$err" ]]; then
+            log ERR "$(t desktop_failed "$err")"
+        else
+            log ERR "$(t desktop_noid "$LOG_FILE")"
+        fi
+        return 1
+    fi
+    [[ "$DEX_PROFILE" == true ]] || return 0
+    adbq -s "$target" shell cmd window set-display-windowing-mode \
+        -d "$id" 5 >/dev/null 2>&1
+    mode=$(adbq -s "$target" shell cmd window get-display-windowing-mode \
+        -d "$id" 2>/dev/null)
+    if [[ "$mode" == *freeform* ]]; then
+        log OK "$(t dex_freeform "$id")"
+    else
+        log WARN "$(t dex_nofreeform "$id")"
+    fi
+    for ((i = 0; i < 6; i++)); do           # the launcher needs a moment
+        adbq -s "$target" shell dumpsys activity activities 2>/dev/null \
+            | dex_on_display "$id" && return 0
+        sleep 0.5
+    done
+    log WARN "$(t dex_absent)"
+    return 0
+}
+
+build_scrcpy_argv() { # kind target label [spec] -> fills the SCRCPY_ARGV array
+    # Order: our flags first, the user's ADBC_SCRCPY_ARGS last, so scrcpy's
+    # last-wins parsing lets the user override anything. The script runs
+    # with IFS=$'\n\t', so flag strings are split explicitly on spaces.
+    local kind="$1" target="$2" label="$3" spec="${4:-}" ll hid
+    local -a flags=() user=()
+    ll=$(low_latency_flags "$target")
+    hid=$(hid_flags "$target")
+    IFS=' ' read -r -a flags <<<"$ll $hid"
+    IFS=' ' read -r -a user <<<"$SCRCPY_ARGS"
+    SCRCPY_ARGV=(scrcpy -s "$target")
+    case "$kind" in
+        screen-off)
+            SCRCPY_ARGV+=(--window-title "$label ($target)" "${flags[@]}"
+                -S -w --power-off-on-close --disable-screensaver) ;;
+        desktop)
+            local -a dex=()
+            IFS=' ' read -r -a dex <<<"$(dex_flags)"
+            SCRCPY_ARGV+=(--window-title "$label desktop ($target)"
+                "${flags[@]}" "${dex[@]}")
+            user_has_option --new-display \
+                || SCRCPY_ARGV+=("--new-display=$spec") ;;
+        *)
+            SCRCPY_ARGV+=(--window-title "$label ($target)" "${flags[@]}") ;;
+    esac
+    SCRCPY_ARGV+=("${user[@]}")
+}
+
+should_failover() { # rc usb_ready wifi_live -> 0 when video must move to Wi-Fi
+    # 2 is scrcpy's "device disconnected" exit code. A window the user
+    # closed exits 0 and a killed session 143: neither is a cable pull. A
+    # USB link still listed as ready means a real error, not an unplug.
+    [[ "$1" == 2 && "$2" != true && "$3" == true ]]
+}
+
+supervise_session() { # kind usb wifi label [spec] - USB first, Wi-Fi on unplug
+    local kind="$1" usb="$2" wifi="$3" label="$4" spec="${5:-}" rc
+    local usb_ready=true wifi_live=false
+    build_scrcpy_argv "$kind" "$usb" "$label" "$spec"
+    "${SCRCPY_ARGV[@]}" 9>&- </dev/null
+    rc=$?
+    if [[ "$rc" == 2 ]]; then
+        for _ in 1 2 3; do       # adb needs a moment to drop the transport
+            is_ready "$usb" || { usb_ready=false; break; }
+            sleep 1
+        done
+        is_live "$wifi" && wifi_live=true
+    fi
+    if ! should_failover "$rc" "$usb_ready" "$wifi_live"; then
+        [[ "$rc" == 2 && "$usb_ready" != true ]] \
+            && log WARN "$(t failover_none "$wifi")"
+        return "$rc"
+    fi
+    log WARN "$(t failover "$usb" "$wifi")"
+    build_scrcpy_argv "$kind" "$wifi" "$label" "$spec"
+    if [[ "$kind" == desktop ]]; then
+        # the new display is created after exec: finish it from a child
+        local before mark
+        before=$(scrcpy_display_ids "$wifi"); mark=$(log_size)
+        ( finish_desktop "$wifi" "$before" "$mark" ) 9>&- </dev/null &
+    fi
+    # exec: the supervisor becomes the Wi-Fi session, nothing is left behind
+    exec "${SCRCPY_ARGV[@]}" 9>&- </dev/null
+}
+
+spawn_session() { # kind label [spec] - start on LINK_PICK, detached
+    local kind="$1" label="$2" spec="${3:-}"
+    log_transport
+    if [[ "$FAILOVER" == true && -n "$LINK_USB" && -n "$LINK_WIFI" \
+          && "$LINK_PICK" == "$LINK_USB" ]]; then
+        bg "$BASH" "$SCRIPT_PATH" -q --lang "$LANG_CODE" __supervise -- \
+            "$kind" "$LINK_USB" "$LINK_WIFI" "$label" "$spec"
+        return 0
+    fi
+    build_scrcpy_argv "$kind" "$LINK_PICK" "$label" "$spec"
+    bg "${SCRCPY_ARGV[@]}"
+}
+
 launch_scrcpy() { # target label
     [[ "$AUTO_SCRCPY" == true ]] || return 0
     have scrcpy || return 0
     local target="$1" label="$2"
-    if pgrep -f -- "scrcpy .*-s $target" >/dev/null 2>&1; then
+    resolve_links "$target" || return 1
+    if [[ -n "$(phone_sessions "mirror input")" ]]; then
         log INFO "$(t scrcpy_run)"; return 0
     fi
     log INFO "$(t scrcpy_go)"
-    # shellcheck disable=SC2086
-    nohup scrcpy -s "$target" --window-title "$label ($target)" $SCRCPY_ARGS \
-        >>"$LOG_FILE" 2>&1 9>&- & disown
+    spawn_session mirror "$label"
 }
 
 scrcpy_screen_off() { # target label - mirror with the physical screen off
     have scrcpy || { log ERR "$(t need scrcpy)"; return 1; }
-    local target="$1" label="${2:-$1}" pid
-    if pgrep -f -- "scrcpy .*-s $target" >/dev/null 2>&1; then
-        if pgrep -af -- scrcpy 2>/dev/null | grep -F -- "-s $target" \
-            | grep -E -q -- '(^| )-S( |$)|--turn-screen-off'; then
-            log INFO "$(t screen_already "$target")"; return 0
+    local target="$1" label="${2:-$1}" pid rows
+    resolve_links "$target" || return 1
+    rows=$(phone_sessions mirror)
+    if [[ -n "$rows" ]]; then
+        if grep -E -q -- '(^| )-S($| )|--turn-screen-off' <<<"$rows"; then
+            log INFO "$(t screen_already "$LINK_PICK")"; return 0
         fi
-        while IFS= read -r pid; do
+        while read -r pid _; do
             [[ "$pid" =~ ^[0-9]+$ ]] && kill "$pid" 2>/dev/null
-        done < <(pgrep -f -- "scrcpy .*-s $target" 2>/dev/null)
+        done <<<"$rows"
         sleep 1
     fi
-    log INFO "$(t screen_off "$target")"
-    # shellcheck disable=SC2086
-    nohup scrcpy -s "$target" --window-title "$label ($target)" \
-        -S -w --power-off-on-close --disable-screensaver $SCRCPY_ARGS \
-        >>"$LOG_FILE" 2>&1 9>&- & disown
+    log INFO "$(t screen_off "$LINK_PICK")"
+    spawn_session screen-off "$label"
+}
+
+# ------------------------------------------------------------------------------
+# 7d) VIRTUAL DISPLAY ("desktop"): a separate screen created by scrcpy 3.0+
+#     with --new-display, for phones without Samsung DeX. Apps opened there
+#     run beside the phone's own screen, which stays as it is.
+# ------------------------------------------------------------------------------
+action_desktop() { # [target] [WxH[/DPI]] - open a virtual display
+    have scrcpy || { log ERR "$(t need scrcpy)"; return 1; }
+    scrcpy_at_least 3 0 || { log ERR "$(t desktop_old)"; return 1; }
+    local want="" size="$DESKTOP_SIZE" dpi="$DESKTOP_DPI" a spec bad label
+    for a in "$@"; do
+        if [[ "$a" =~ ^[0-9]+x[0-9]+(/[0-9]+)?$ ]]; then
+            size="${a%%/*}"
+            [[ "$a" == */* ]] && dpi="${a#*/}"
+        elif [[ -n "$a" ]]; then
+            want="$a"
+        fi
+    done
+    if ! spec=$(display_spec "$size" "$dpi"); then
+        log ERR "$(t desktop_bad "$size/$dpi")"; return 1
+    fi
+    if bad=$(desktop_conflict "$SCRCPY_ARGS"); then
+        log ERR "$(t desktop_conflict "$bad")"; return 1
+    fi
+    if [[ -z "$want" ]]; then
+        want=$(input_target auto) || { log ERR "$(t desktop_pick)"; return 1; }
+    fi
+    resolve_links "$want" || return 1
+    if [[ -n "$(phone_sessions desktop)" ]]; then
+        log OK "$(t desktop_run "$LINK_PICK")"; return 0
+    fi
+    user_has_option --new-display && log INFO "$(t desktop_user)"
+    label=$(resolve_label "$LINK_PICK" "$LINK_PICK")
+    log INFO "$(t desktop_on "$spec" "$LINK_PICK")"
+    local before mark
+    before=$(scrcpy_display_ids "$LINK_PICK"); mark=$(log_size)
+    spawn_session desktop "$label" "$spec"
+    finish_desktop "$LINK_PICK" "$before" "$mark" || return 1
+    [[ "$DEX_PROFILE" == true ]] && log INFO "$(t desktop_hint)"
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# 7e) DEX OVER HDMI: the complete DeX. A virtual display never gets One UI's
+#     desktop window manager (title bars, running apps in the taskbar, desks);
+#     a physical monitor does. A USB-C to HDMI adapter into a USB HDMI capture
+#     card shows that real DeX in a window here, and a control-only scrcpy
+#     session drives it with this computer's mouse and keyboard (UHID) and
+#     brings the sound back (HDMI audio would otherwise go to the card).
+# ------------------------------------------------------------------------------
+v4l2_devices() { # -> "dev<TAB>name<TAB>index" per V4L2 node (Linux sysfs)
+    local d name idx
+    for d in /sys/class/video4linux/video*; do
+        [[ -r "$d/name" ]] || continue
+        name=$(tr -d '\n' <"$d/name")
+        idx=$(cat "$d/index" 2>/dev/null || echo 0)
+        printf '/dev/%s\t%s\t%s\n' "${d##*/}" "$name" "$idx"
+    done
+}
+
+pick_capture_device() { # wanted ; stdin device rows -> capture card node (pure)
+    # A webcam must never be picked by itself: only primary nodes (index 0)
+    # whose name looks like an HDMI capture card count. A device the user
+    # named is taken as is.
+    awk -F'\t' -v want="$1" '
+        want != "" && want != "auto" {
+            if ($1 == want) { print $1; ok = 1; exit }
+            next }
+        $3 != "0" { next }
+        { n = tolower($2) }
+        n ~ /camera|webcam|facetime|integrated|infrared/ { next }
+        n ~ /capture|hdmi|usb video|ms21[0-9][0-9]|cam link|elgato|avermedia|ugreen|grabber|hd60/ {
+            print $1; ok = 1; exit }
+        END { exit ok ? 0 : 1 }'
+}
+
+hdmi_viewer_argv() { # attempt dev size fps -> fills HDMI_ARGV
+    # Shortest path from the card to the screen: no input buffering, no
+    # probing, late frames dropped. Attempts, best first:
+    #   0 MJPEG at size/fps (how 1080p60 cards stream)
+    #   1 size/fps in the card's default format   2 the card's defaults
+    local n="$1" dev="$2" size="$3" fps="$4"
+    HDMI_ARGV=(ffplay -hide_banner -loglevel error -fflags nobuffer
+        -flags low_delay -framedrop -sync ext -probesize 32
+        -analyzeduration 0 -window_title "$HDMI_TITLE" -f v4l2)
+    case "$n" in
+        0) HDMI_ARGV+=(-input_format mjpeg -video_size "$size"
+               -framerate "$fps") ;;
+        1) HDMI_ARGV+=(-video_size "$size" -framerate "$fps") ;;
+    esac
+    HDMI_ARGV+=(-i "$dev")
+}
+
+hdmi_session_pids() { # pids of the HDMI viewer and its input session
+    ps -eo pid=,command= 2>/dev/null | awk -v t="$HDMI_TITLE" '
+        ($2 ~ /(^|\/)(ffplay|scrcpy)$/) && index($0, t) { print $1 }'
+}
+
+capture_summary() { # -> "dev (name) ..." of the primary video nodes
+    v4l2_devices | awk -F'\t' '$3 == "0" { printf "%s%s (%s)", sep, $1, $2; sep = ", " }'
+}
+
+action_dex_hdmi() { # [target] - toggle real DeX through an HDMI capture card
+    local want="" a pids pid dev n mark started=false err
+    for a in "$@"; do [[ -n "$a" ]] && want="$a"; done
+    pids=$(hdmi_session_pids)
+    if [[ -n "$pids" ]]; then
+        while IFS= read -r pid; do
+            [[ "$pid" =~ ^[0-9]+$ ]] && kill "$pid" 2>/dev/null
+        done <<<"$pids"
+        log OK "$(t hdmi_off)"
+        return 0
+    fi
+    have ffplay || { log ERR "$(t need ffplay)"; return 1; }
+    if ! dev=$(v4l2_devices | pick_capture_device "$CAPTURE_DEVICE"); then
+        log ERR "$(t hdmi_nocard "$(capture_summary)")"
+        return 1
+    fi
+    log INFO "$(t hdmi_card "$dev")"
+    mark=$(log_size)
+    for n in 0 1 2; do
+        hdmi_viewer_argv "$n" "$dev" "$CAPTURE_SIZE" "$CAPTURE_FPS"
+        bg "${HDMI_ARGV[@]}"
+        sleep 1.5                       # a refused format exits at once
+        if [[ -n "$(hdmi_session_pids)" ]]; then started=true; break; fi
+    done
+    if [[ "$started" != true ]]; then
+        err=$(tail -c +"$(( ${mark:-0} + 1 ))" "$LOG_FILE" 2>/dev/null \
+            | grep -v '^[[:space:]]*$' | tail -n 1)
+        log ERR "$(t hdmi_viewer_failed "${err:-$LOG_FILE}")"
+        return 1
+    fi
+    # the laptop mouse/keyboard (UHID) and the sound, over adb
+    if [[ -z "$want" ]] && ! want=$(input_target auto); then
+        log WARN "$(t hdmi_noinput)"; return 0
+    fi
+    if ! have scrcpy || ! scrcpy_at_least 2 4; then
+        log WARN "$(t hdmi_noinput)"; return 0
+    fi
+    resolve_links "$want" || { log WARN "$(t hdmi_noinput)"; return 0; }
+    bg scrcpy -s "$LINK_PICK" --no-video --keyboard=uhid --mouse=uhid \
+        --audio-buffer=20 --window-width=320 --window-height=120 \
+        --always-on-top --window-title "$HDMI_TITLE input ($LINK_PICK)"
+    focus_input_window "^$HDMI_TITLE input"
+    log OK "$(t hdmi_on "$LINK_PICK")"
+}
+
+# ------------------------------------------------------------------------------
+# 7f) UPDATE: a clone follows the release tags. Fast-forward only, never over
+#     local edits or another branch; anything else is reported, not forced.
+# ------------------------------------------------------------------------------
+newest_release_tag() { # stdin `git tag -l` -> highest vX.Y.Z (pure)
+    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1.2,1n -k2,2n -k3,3n \
+        | tail -n 1
+}
+
+action_update() { # bring this clone to the newest release
+    local root tag new
+    root=$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)
+    if [[ -z "$root" || ! -d "$root/.git" ]] || ! have git; then
+        log ERR "$(t upd_nogit)"; return 1
+    fi
+    if [[ -n "$(git -C "$root" status --porcelain --untracked-files=no)" ]]; then
+        log ERR "$(t upd_dirty)"; return 1
+    fi
+    if [[ "$(git -C "$root" rev-parse --abbrev-ref HEAD)" != main ]]; then
+        log ERR "$(t upd_branch)"; return 1
+    fi
+    log INFO "$(t upd_check)"
+    if ! run_to 60 git -C "$root" fetch --tags origin >>"$LOG_FILE" 2>&1; then
+        log ERR "$(t upd_fetch)"; return 1
+    fi
+    tag=$(git -C "$root" tag -l 'v*' | newest_release_tag)
+    if [[ -z "$tag" ]]; then log ERR "$(t upd_fetch)"; return 1; fi
+    if git -C "$root" merge-base --is-ancestor "$tag" HEAD 2>/dev/null; then
+        log OK "$(t upd_latest "$VERSION")"; return 0
+    fi
+    if ! git -C "$root" merge --ff-only "$tag" >>"$LOG_FILE" 2>&1; then
+        log ERR "$(t upd_diverged)"; return 1
+    fi
+    new=$(sed -n 's/^readonly VERSION="\(.*\)"/\1/p' "$root/scripts/adbconnect.sh")
+    log OK "$(t upd_done "$VERSION" "${new:-$tag}")"
+}
+
+action_links() { # one row per physical phone: its USB and wireless links
+    local t hw seen=" " links usb wifi pick n=0
+    while IFS= read -r t; do
+        [[ -z "$t" ]] && continue
+        hw=$(serial_of_target "$t")
+        [[ -n "$hw" && "$seen" == *" $hw "* ]] && continue
+        seen+="$hw "
+        links=$(device_links "$t")
+        usb="${links%%$'\t'*}"; wifi="${links#*$'\t'}"
+        pick=$(pick_transport "$TRANSPORT" "$usb" "$wifi") || pick="-"
+        log INFO "$(t links_row "$(resolve_label "$t" "$t")" "${usb:--}" \
+            "${wifi:--}" "$pick" "$TRANSPORT")"
+        n=$((n + 1))
+    done < <(adbc devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+    (( n > 0 )) || { log WARN "$(t none_conn)"; return 1; }
+}
+
+# ------------------------------------------------------------------------------
+# Input-only mode: no mirroring at all. The PC mouse/keyboard become real HID
+# devices on the phone (scrcpy "control only" over UHID, or --otg over USB).
+# The only UI is a small always-on-top pad window - it must be focused for
+# scrcpy to capture the mouse and receive keys, so it is focused on launch
+# and one click on it re-captures after Alt/Super. `input` again toggles off.
+# ------------------------------------------------------------------------------
+scrcpy_session_rows() { # "pid command" rows - only real scrcpy processes
+    # Matching on the command name (never on a raw pattern in the tool's own
+    # command line) keeps shells that merely mention scrcpy out of the list.
+    ps -eo pid=,command= 2>/dev/null \
+        | awk '$2 == "scrcpy" || $2 ~ /\/scrcpy$/ \
+               {print $1, substr($0, index($0, $2))}'
+}
+
+input_session_pids() { # [target] - pids of control-only sessions
+    local target="${1:-}"
+    scrcpy_session_rows | grep -F -- "--no-video" \
+        | { if [[ -n "$target" ]]; then grep -F -- "-s $target"; else cat; fi; } \
+        | awk '{print $1}'
+}
+
+input_target() { # [want] -> the device the toggle should use
+    local want="${1:-}"
+    if [[ -n "$want" && "$want" != auto && "$want" != all && "$want" != "" ]]; then
+        printf '%s' "$want"; return 0
+    fi
+    if [[ -n "${ADBC_INPUT_TARGET:-}" ]]; then
+        printf '%s' "$ADBC_INPUT_TARGET"; return 0
+    fi
+    local devs
+    devs=$(adbc devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+    # one wireless device wins, so a cable on the same phone never confuses it
+    if [[ "$(grep -c ':' <<<"$devs" || true)" == 1 ]]; then
+        grep ':' <<<"$devs"; return 0
+    fi
+    if [[ "$(grep -c -v ':' <<<"$devs" || true)" == 1 ]]; then
+        grep -v ':' <<<"$devs"; return 0
+    fi
+    return 1
+}
+
+focus_input_window() { # search-prefix - X11: focus the pad so capture starts
+    # scrcpy only captures the relative mouse (and receives keys) while
+    # its window is focused; spawned in the background the pad starts
+    # unfocused, so nudge the window manager. The mutter WM frame matches
+    # the title search too and cannot hold input focus, so only windows
+    # owned by a scrcpy process are tried. Best-effort, never fails.
+    have xdotool || return 0
+    [[ -n "${DISPLAY:-}" ]] || return 0
+    local wid pid
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        while IFS= read -r wid; do
+            pid=$(xdotool getwindowpid "$wid" 2>/dev/null) || continue
+            pgrep -x scrcpy 2>/dev/null | grep -qx "$pid" || continue
+            if xdotool windowactivate --sync "$wid" 2>/dev/null &&
+                    [[ "$(xdotool getwindowfocus 2>/dev/null)" == "$wid" ]]; then
+                return 0
+            fi
+            xdotool windowfocus --sync "$wid" 2>/dev/null
+            [[ "$(xdotool getwindowfocus 2>/dev/null)" == "$wid" ]] && return 0
+        done < <(xdotool search --name "$1" 2>/dev/null)
+        sleep 0.3
+    done
+    return 0
+}
+
+launch_input() { # target - PC mouse/keyboard to the phone, zero mirroring
+    have scrcpy || { log ERR "$(t need scrcpy)"; return 1; }
+    scrcpy_at_least 2 4 || { log ERR "$(t input_old)"; return 1; }
+    local target="$1"
+    log INFO "$(t input_on "$target")"
+    # a small always-on-top pad window: scrcpy captures the relative mouse
+    # (and receives keys) only while it is focused, and one click on the
+    # pad re-captures it at any time after Alt/Super frees it.
+    bg scrcpy --no-video --no-audio --keyboard=uhid --mouse=uhid \
+        --window-width=320 --window-height=120 --always-on-top \
+        --window-title "AWM input ($target)" -s "$target"
+    focus_input_window "^AWM input"
+    log INFO "$(t input_on_hint)"
+}
+
+stop_input() { # [target] - kill running control-only sessions
+    local pids pid stopped=false
+    pids=$(input_session_pids "${1:-}")
+    [[ -z "$pids" ]] && return 1
+    while IFS= read -r pid; do
+        [[ "$pid" =~ ^[0-9]+$ ]] && kill "$pid" 2>/dev/null && stopped=true
+    done <<<"$pids"
+    [[ "$stopped" == true ]] || return 1
+    log OK "$(t input_off)"
+}
+
+otg_session_pids() { # pids of running scrcpy --otg sessions
+    scrcpy_session_rows | grep -F -- "--otg" | awk '{print $1}'
+}
+
+launch_otg() { # [serial] - keyboard/mouse as real USB devices via AOA
+    have scrcpy || { log ERR "$(t need scrcpy)"; return 1; }
+    local serial="${1:-}" args=(--otg)
+    [[ -n "$serial" ]] && args+=(-s "$serial")
+    log INFO "$(t input_otg "${serial:-auto}")"
+    bg scrcpy "${args[@]}"
+    log INFO "$(t input_on_hint)"
+}
+
+action_input() { # [target] [otg] - toggle input-only mode
+    local want="${1:-}" otg="${2:-false}" pids pid
+    if [[ "$otg" == true ]]; then
+        if [[ -n "$(otg_session_pids)" ]]; then
+            while IFS= read -r pid; do
+                [[ "$pid" =~ ^[0-9]+$ ]] && kill "$pid" 2>/dev/null
+            done < <(otg_session_pids)
+            log OK "$(t input_otg_off)"
+        else
+            launch_otg "$want"
+        fi
+        return 0
+    fi
+    if [[ -n "$want" && "$want" != auto && "$want" != all ]]; then
+        resolve_links "$want" || return 1
+        # the toggle sees the phone, not one of its names: a session
+        # started over Wi-Fi is stopped even when the cable is up now
+        pids=$(phone_sessions input | awk '{print $1}')
+        if [[ -n "$pids" ]]; then
+            while IFS= read -r pid; do
+                [[ "$pid" =~ ^[0-9]+$ ]] && kill "$pid" 2>/dev/null
+            done <<<"$pids"
+            log OK "$(t input_off)"
+            return 0
+        fi
+        want="$LINK_PICK"
+    else
+        # no device named: stop whatever input session runs, else pick one
+        stop_input "" && return 0   # "" = every device
+        want=$(input_target auto) || { log ERR "$(t input_pick)"; return 1; }
+        resolve_links "$want" || return 1
+        want="$LINK_PICK"
+    fi
+    launch_input "$want"
 }
 
 screen_on() { # target - wake the physical screen, mirroring continues
-    local target="$1"
+    local target
+    target=$(prefer_usb_target "$1")   # same phone, quickest link
     if ! adbc -s "$target" shell input keyevent KEYCODE_WAKEUP \
         >>"$LOG_FILE" 2>&1; then
         log ERR "$(t screen_fail "$target")"; return 1
@@ -897,7 +1767,7 @@ action_watch() {
 action_doctor() {
     printf '\n%s%s%s\n' "$BOLD" "$(t doctor)" "$NC"
     local tool
-    for tool in adb scrcpy ss ping timeout jq; do
+    for tool in adb scrcpy ffplay ss ping timeout jq; do
         if have "$tool"; then log OK "$tool -> $(command -v "$tool")"
         else log WARN "$tool -> missing"; fi
     done
@@ -907,6 +1777,7 @@ action_doctor() {
     log INFO "cache : $CACHE_FILE ($(cache_rows | grep -c . || true) devices)"
     log INFO "known : $(known_devices | grep -c . || true) unique devices"
     log INFO "log   : $LOG_FILE"
+    log INFO "video : $(capture_summary)"
     log INFO "lan   : $(ip -o -4 addr show scope global 2>/dev/null | awk '{printf "%s(%s) ", $2, $4}')"
     action_list
 }
@@ -927,6 +1798,14 @@ Commands:
   disconnect [t|all] drop wireless links on this machine
   screen-off [t|all] mirror with the physical screen off (laptop only)
   screen-on [t|all]  wake the physical screen, mirroring continues
+  input [t] [--otg]  mouse+keyboard only on the phone, no screen (toggle)
+  desktop|dex [t] [WxH[/DPI]]
+                     separate virtual display (scrcpy 3.0+); Samsung
+                     phones run real DeX on it
+  dex-hdmi [t]       the complete DeX through an HDMI capture card, driven
+                     by this computer's mouse and keyboard (toggle)
+  links              each phone's USB and wireless links, and the video link
+  update             bring this copy to the newest GitHub release
   doctor             environment + config diagnostics
   help               this screen
 
@@ -935,6 +1814,13 @@ Options:
   -r, --retries N    attempts per address (default $MAX_RETRIES)
   -s, --scrcpy       force scrcpy launch
   -S, --no-scrcpy    disable scrcpy
+      --otg          input mode over USB via AOA (no adb needed)
+      --transport M  video link: auto (USB first) | usb | wifi (default $TRANSPORT)
+      --no-failover  do not move USB video to Wi-Fi when the cable is pulled
+      --notify       also show results and errors as desktop notifications
+      --size WxH     virtual display size (default $DESKTOP_SIZE)
+      --dpi N        virtual display density (default $DESKTOP_DPI)
+      --capture DEV  HDMI capture card for dex-hdmi (default $CAPTURE_DEVICE)
   -v, --verbose      debug output
   -q, --quiet        errors only
       --lang ar|en   force language
@@ -950,19 +1836,33 @@ Log file   : $LOG_FILE
 EOF
 }
 
+# Sourced (tests, other scripts): define everything above, run nothing.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
 # ------------------------------------------------------------------------------
 # 9) ARG PARSING
 # ------------------------------------------------------------------------------
 CMD=""
 ARGS=()
+INPUT_OTG=false
 while (($#)); do
     case "$1" in
-        connect|reconnect|r|pair|watch|w|list|l|disconnect|doctor|help|screen-off|screen-on)
+        connect|reconnect|r|pair|watch|w|list|l|disconnect|doctor|help|screen-off|screen-on|input|desktop|dex|dex-hdmi|hdmi|links|update|__supervise)
             [[ -z "$CMD" ]] && CMD="$1" || ARGS+=("$1") ;;
         -p|--port)      START_PORT="${2:?}"; shift ;;
         -r|--retries)   MAX_RETRIES="${2:?}"; shift ;;
         -s|--scrcpy)    AUTO_SCRCPY=true ;;
         -S|--no-scrcpy) AUTO_SCRCPY=false ;;
+        --otg)          INPUT_OTG=true ;;
+        --transport)    TRANSPORT="${2:?}"; shift ;;
+        --no-failover)  FAILOVER=false ;;
+        --notify)       NOTIFY=true ;;
+        --size)         DESKTOP_SIZE="${2:?}"; shift ;;
+        --dpi)          DESKTOP_DPI="${2:?}"; shift ;;
+        --capture)      CAPTURE_DEVICE="${2:?}"; shift ;;
+        --)             shift; ARGS+=("$@"); break ;;
         -v|--verbose)   VERBOSE=true ;;
         -q|--quiet)     QUIET=true ;;
         --lang)         LANG_CODE="${2:?}"; shift ;;
@@ -980,6 +1880,7 @@ CMD="${CMD:-connect}"
 # ------------------------------------------------------------------------------
 init_log "$CMD ${ARGS[*]:-}"
 have adb || die "$(t need adb)"
+valid_transport_mode "$TRANSPORT" || die "$(t transport_bad "$TRANSPORT")"
 
 # seed a documented config template once (never overwrite user edits)
 if [[ ! -e "$CONFIG_FILE" ]]; then
@@ -995,6 +1896,13 @@ if [[ ! -e "$CONFIG_FILE" ]]; then
 #WATCH_INTERVAL=20
 #PREFER_IFACES="wlan,wifi,eth,ap"
 #LANG_CODE=auto      # ar | en | auto
+#ADBC_INPUT_TARGET=  # device for `input` mode when several are connected
+#TRANSPORT=auto      # video link: auto (USB first) | usb | wifi
+#FAILOVER=true       # USB video moves to Wi-Fi when the cable is pulled
+#DESKTOP_SIZE=1920x1080
+#DESKTOP_DPI=160
+#CAPTURE_DEVICE=auto # HDMI capture card for dex-hdmi, e.g. /dev/video2
+#DEX_PROFILE=true    # DeX-style right click, app hand-back, on-screen keyboard
 #LOG_FILE=/tmp/adbconnect.log
 TPL
 fi
@@ -1004,7 +1912,8 @@ fi
 # `connect` or `reconnect` only ever waits for the current pass to finish
 # instead of being refused outright.
 case "$CMD" in
-    list|l|disconnect|doctor|help|watch|w|screen-off|screen-on) LOCK_REQUIRED=false ;;
+    list|l|disconnect|doctor|help|watch|w|screen-off|screen-on|input|desktop|dex|dex-hdmi|hdmi|links|update|__supervise)
+        LOCK_REQUIRED=false ;;
     *)                                     LOCK_REQUIRED=true ;;
 esac
 
@@ -1019,7 +1928,8 @@ if $LOCK_REQUIRED; then
     fi
 fi
 
-# shellcheck disable=SC2317
+# invoked through `trap cleanup EXIT`, which shellcheck cannot follow
+# shellcheck disable=SC2317,SC2329
 cleanup() { printf '%s' "$NC"; }
 trap cleanup EXIT
 trap 'printf "\n"; log WARN "interrupted"; exit 130' INT TERM
@@ -1040,6 +1950,12 @@ case "$CMD" in
     disconnect)   action_disconnect "${ARGS[0]:-all}" ;;
     screen-off)   action_screen off "${ARGS[0]:-all}" ;;
     screen-on)    action_screen on "${ARGS[0]:-all}" ;;
+    input)        action_input "${ARGS[0]:-}" "$INPUT_OTG" ;;
+    desktop|dex)  action_desktop "${ARGS[@]+"${ARGS[@]}"}" || RC=$? ;;
+    dex-hdmi|hdmi) action_dex_hdmi "${ARGS[@]+"${ARGS[@]}"}" || RC=$? ;;
+    links)        action_links || RC=$? ;;
+    update)       action_update || RC=$? ;;
+    __supervise)  supervise_session "${ARGS[@]+"${ARGS[@]}"}" || RC=$? ;;
     doctor)       action_doctor ;;
     *)            usage; RC=1 ;;
 esac

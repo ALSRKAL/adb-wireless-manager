@@ -5,7 +5,27 @@ on:
     branches: [main]
   pull_request:
 
+# read-only token; a newer push to the same branch cancels the older run
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  release-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # the same check the release workflow runs before it builds anything,
+      # so a version mismatch is caught on the PR, not on the tag
+      - name: One version everywhere, with a changelog entry
+        run: python3 tests/check_release.py
+
   tests:
     strategy:
       fail-fast: false

@@ -1358,5 +1358,1340 @@ class ConnectVerifyTests(unittest.TestCase):
         self.assertEqual(got, "NEW9")
 
 
+class LowLatencyMirrorTests(unittest.TestCase):
+    """The gaming profile: 60 fps, trimmed audio buffer, per-link bitrate."""
+
+    USB = "R5CX15D4P7P"
+    NET = "192.168.100.65:5555"
+
+    def _flags(self, target, user="", version=(3, 3), enabled=True):
+        with mock.patch.object(adbtray, "S") as s, \
+             mock.patch.object(adbtray, "scrcpy_version",
+                               return_value=version):
+            s.get.side_effect = \
+                lambda k: enabled if k == "low_latency" else None
+            return adbtray.low_latency_flags(target, user)
+
+    def test_usb_profile_caps_fps_and_raises_bitrate(self):
+        added = self._flags(self.USB)
+        self.assertIn("--max-fps=60", added)
+        self.assertIn("--audio-buffer=20", added)
+        self.assertIn("--video-bit-rate=24M", added)
+
+    def test_wifi_profile_is_leaner_on_bitrate(self):
+        added = self._flags(self.NET)
+        self.assertIn("--video-bit-rate=12M", added)
+        self.assertNotIn("--video-bit-rate=24M", added)
+
+    def test_user_flags_win_over_the_profile(self):
+        added = self._flags(self.USB,
+                            "--max-fps 30 -b 40M --audio-buffer=100")
+        self.assertEqual(added, [])
+
+    def test_profile_can_be_switched_off(self):
+        self.assertEqual(self._flags(self.USB, enabled=False), [])
+
+    def test_old_scrcpy_only_gets_the_bitrate(self):
+        added = self._flags(self.USB, version=(1, 23))
+        self.assertEqual(added, ["--video-bit-rate=24M"])
+
+    def test_launch_includes_profile(self):
+        with mock.patch.object(adbtray, "scrcpy_running",
+                               return_value=False), \
+             mock.patch.object(adbtray, "low_latency_flags",
+                               return_value=["--max-fps=60"]), \
+             mock.patch.object(adbtray, "hid_flags", return_value=[]), \
+             mock.patch("subprocess.Popen") as pop, \
+             mock.patch("time.sleep"):
+            pop.return_value.poll.return_value = None
+            self.assertTrue(adbtray.launch_scrcpy(self.USB, "--no-audio"))
+            cmd = pop.call_args_list[0][0][0]
+            self.assertEqual(cmd[:3], ["scrcpy", "-s", self.USB])
+            self.assertIn("--no-audio", cmd)
+            self.assertIn("--max-fps=60", cmd)
+            self.assertEqual(pop.call_count, 1)
+
+    def test_dead_scrcpy_retries_with_user_args_only(self):
+        """An old scrcpy rejecting an added flag must not lose the mirror."""
+        with mock.patch.object(adbtray, "scrcpy_running",
+                               return_value=False), \
+             mock.patch.object(adbtray, "low_latency_flags",
+                               return_value=["--max-fps=60"]), \
+             mock.patch.object(adbtray, "hid_flags", return_value=[]), \
+             mock.patch("subprocess.Popen") as pop, \
+             mock.patch("time.sleep"):
+            pop.return_value.poll.side_effect = [2, None, None]
+            self.assertTrue(adbtray.launch_scrcpy(self.USB, "--no-audio"))
+            self.assertEqual(pop.call_count, 2)
+            fallback = pop.call_args_list[1][0][0]
+            self.assertNotIn("--max-fps=60", fallback)
+            self.assertIn("--no-audio", fallback)
+
+    def test_all_attempts_dead_reports_failure(self):
+        with mock.patch.object(adbtray, "scrcpy_running",
+                               return_value=False), \
+             mock.patch.object(adbtray, "low_latency_flags",
+                               return_value=["--max-fps=60"]), \
+             mock.patch.object(adbtray, "hid_flags", return_value=[]), \
+             mock.patch("subprocess.Popen") as pop, \
+             mock.patch("time.sleep"):
+            pop.return_value.poll.side_effect = [1, 1]
+            self.assertFalse(adbtray.launch_scrcpy(self.USB, ""))
+            self.assertEqual(pop.call_count, 2)
+
+    def test_low_latency_is_on_by_default(self):
+        self.assertTrue(adbtray.DEFAULT_SETTINGS.get("low_latency"))
+
+    def test_cli_and_windows_parity(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "scripts", "adbconnect.sh"),
+                  encoding="utf-8") as f:
+            sh_src = f.read()
+        for token in ("low_latency_flags", "prefer_usb_target",
+                      "--max-fps=60", "--audio-buffer=20",
+                      "--video-bit-rate=24M", "--video-bit-rate=12M",
+                      "read -r -a flags"):
+            self.assertIn(token, sh_src)
+        # the script runs with IFS=$'\n\t', so every scrcpy launch must
+        # split its flag strings explicitly instead of relying on $IFS
+        self.assertNotIn(" $ll $hid ", sh_src)
+        with open(os.path.join(root, "scripts", "adbconnect.ps1"),
+                  encoding="utf-8") as f:
+            ps_src = f.read()
+        for token in ("Get-LowLatencyArgs", "Resolve-UsbTarget",
+                      "--max-fps=60", "--video-bit-rate=24M"):
+            self.assertIn(token, ps_src)
+
+
+class HidModeTests(unittest.TestCase):
+    """UHID: PC keyboard as a physical device; mouse keeps the free default."""
+
+    T = "R5CX15D4P7P"
+
+    def _flags(self, user="", version=(3, 3), enabled=True):
+        with mock.patch.object(adbtray, "S") as s, \
+             mock.patch.object(adbtray, "scrcpy_version",
+                               return_value=version):
+            s.get.side_effect = \
+                lambda k: enabled if k == "hid_mode" else None
+            return adbtray.hid_flags(self.T, user)
+
+    def test_keyboard_uhid_default_mouse(self):
+        added = self._flags()
+        self.assertEqual(added, ["--keyboard=uhid"])
+        # the pointer must stay with the computer: never captured (uhid)
+        # and never swallowed by the window either (disabled)
+        self.assertNotIn("--mouse=uhid", added)
+        self.assertNotIn("--mouse=disabled", added)
+
+    def test_off_by_default(self):
+        self.assertFalse(adbtray.DEFAULT_SETTINGS.get("hid_mode"))
+        self.assertEqual(self._flags(enabled=False), [])
+
+    def test_requires_scrcpy_2_4(self):
+        self.assertEqual(self._flags(version=(2, 3)), [])
+        self.assertEqual(self._flags(version=(2, 4)), ["--keyboard=uhid"])
+
+    def test_user_choice_wins(self):
+        self.assertEqual(self._flags(user="--keyboard=sdk"), [])
+        self.assertEqual(self._flags(user="-K"), [])
+        self.assertEqual(self._flags(user="--mouse=sdk"), ["--keyboard=uhid"])
+        self.assertEqual(self._flags(user="-M"), ["--keyboard=uhid"])
+        self.assertEqual(self._flags(user="--keyboard=sdk --mouse=sdk"), [])
+
+    def test_otg_mode_gets_no_uhid_flags(self):
+        self.assertEqual(self._flags(user="--otg"), [])
+
+    def test_launch_includes_hid_flags(self):
+        with mock.patch.object(adbtray, "scrcpy_running",
+                               return_value=False), \
+             mock.patch.object(adbtray, "low_latency_flags",
+                               return_value=[]), \
+             mock.patch.object(adbtray, "hid_flags",
+                               return_value=["--keyboard=uhid"]), \
+             mock.patch("subprocess.Popen") as pop, \
+             mock.patch("time.sleep"):
+            pop.return_value.poll.return_value = None
+            self.assertTrue(adbtray.launch_scrcpy(self.T, ""))
+            cmd = pop.call_args_list[0][0][0]
+            self.assertIn("--keyboard=uhid", cmd)
+            # a plain mirror must never capture or swallow the pointer
+            self.assertNotIn("--mouse=uhid", cmd)
+            self.assertNotIn("--mouse=disabled", cmd)
+
+    def test_keyboard_layout_helper_and_menu_wiring(self):
+        ok = mock.Mock(returncode=0)
+        with mock.patch("subprocess.run", return_value=ok) as run:
+            self.assertTrue(
+                adbtray.open_physical_keyboard_settings(self.T))
+            args = run.call_args[0][0]
+            self.assertIn("android.settings.HARD_KEYBOARD_SETTINGS", args)
+        with mock.patch("subprocess.run", side_effect=OSError):
+            self.assertFalse(
+                adbtray.open_physical_keyboard_settings(self.T))
+        with open(os.path.join(os.path.dirname(__file__), "..", "tray",
+                               "adbtray.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("open_input_settings", src)
+        self.assertIn("Phone keyboard settings (for UHID)", src)
+
+    def test_cli_and_windows_parity_hid(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "scripts", "adbconnect.sh"),
+                  encoding="utf-8") as f:
+            sh_src = f.read()
+        for token in ("hid_flags", "HID_MODE", "--keyboard=uhid",
+                      "--mouse=uhid"):
+            self.assertIn(token, sh_src)
+        with open(os.path.join(root, "scripts", "adbconnect.ps1"),
+                  encoding="utf-8") as f:
+            ps_src = f.read()
+        for token in ("Get-HidArgs", "Test-ScrcpyHidSupport", "HidMode",
+                      "--keyboard=uhid", "--mouse=uhid"):
+            self.assertIn(token, ps_src)
+
+
+class InputOnlyTests(unittest.TestCase):
+    """Input-only mode: control the phone, never mirror it."""
+
+    T = "192.168.0.10:41219"
+
+    def test_input_argv_is_control_only(self):
+        argv = adbtray.input_argv(self.T)
+        self.assertEqual(argv[:3], ["scrcpy", "-s", self.T])
+        for token in ("--no-video", "--no-audio", "--keyboard=uhid",
+                      "--mouse=uhid", "--window-width=320",
+                      "--window-height=120", "--always-on-top"):
+            self.assertIn(token, argv)
+        # the 1x1 dot was unfocusable: a clickable pad is what allows a
+        # re-capture after Alt/Super frees the pointer
+        self.assertNotIn("--window-borderless", argv)
+        self.assertNotIn("--max-fps=60", argv)
+        self.assertIn(f"AWM input ({self.T})", " ".join(argv))
+
+    def test_toggle_starts_when_idle(self):
+        with mock.patch.object(adbtray, "input_running",
+                               return_value=False), \
+             mock.patch.object(adbtray, "launch_input",
+                               return_value=True) as launch, \
+             mock.patch.object(adbtray, "notify"):
+            self.assertTrue(adbtray.toggle_input(self.T))
+            launch.assert_called_once_with(self.T)
+
+    def test_toggle_stops_when_running(self):
+        with mock.patch.object(adbtray, "input_running",
+                               return_value=True), \
+             mock.patch.object(adbtray, "stop_input",
+                               return_value=True) as stop, \
+             mock.patch.object(adbtray, "notify"):
+            self.assertFalse(adbtray.toggle_input(self.T))
+            stop.assert_called_once_with(self.T)
+
+    def test_launch_input_needs_scrcpy_2_4(self):
+        with mock.patch.object(adbtray, "scrcpy_version",
+                               return_value=(2, 3)), \
+             mock.patch.object(adbtray, "_spawn_scrcpy") as spawn, \
+             mock.patch.object(adbtray, "notify") as note:
+            self.assertFalse(adbtray.launch_input(self.T))
+            spawn.assert_not_called()
+            note.assert_called_once()
+        with mock.patch.object(adbtray, "scrcpy_version",
+                               return_value=(3, 3)), \
+             mock.patch.object(adbtray, "_spawn_scrcpy",
+                               return_value=True) as spawn, \
+             mock.patch.object(adbtray, "_focus_input_window"), \
+             mock.patch.object(adbtray.threading, "Thread") as th:
+            self.assertTrue(adbtray.launch_input(self.T))
+            self.assertEqual(spawn.call_args[0][0],
+                             adbtray.input_argv(self.T))
+            # the pad gets focused in the background so capture starts
+            th.assert_called_once()
+            th.return_value.start.assert_called_once()
+
+    def test_focus_input_window_skips_wm_frame(self):
+        # id 99 is the mutter WM frame (not a scrcpy process) and cannot
+        # hold input focus, so it must be skipped; the real client 1234,
+        # owned by scrcpy pid 4321, wins
+        def fake_run(argv, **kw):
+            out = ""
+            if argv[:2] == ["pgrep", "-x"]:
+                out = "4321\n"
+            elif argv[:3] == ["xdotool", "search", "--name"]:
+                out = "99 1234\n"
+            elif argv[:2] == ["xdotool", "getwindowpid"]:
+                out = "1000\n" if argv[2] == "99" else "4321\n"
+            elif argv[:2] == ["xdotool", "getwindowfocus"]:
+                out = "1234\n"
+            return mock.Mock(stdout=out, returncode=0)
+
+        with mock.patch.dict(os.environ, {"DISPLAY": ":1"}), \
+             mock.patch.object(adbtray, "IS_WINDOWS", False), \
+             mock.patch.object(adbtray.shutil, "which",
+                               return_value="/usr/bin/xdotool"), \
+             mock.patch("subprocess.run", side_effect=fake_run) as run:
+            adbtray._focus_input_window()
+        acts = [c[0][0] for c in run.call_args_list
+                if c[0][0][:2] == ["xdotool", "windowactivate"]]
+        self.assertEqual([a[3] for a in acts], ["1234"])
+        done = mock.Mock(stdout="", returncode=0)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(adbtray, "IS_WINDOWS", False), \
+             mock.patch("subprocess.run", return_value=done) as run:
+            adbtray._focus_input_window()
+            run.assert_not_called()
+
+    def test_stop_input_kills_only_control_sessions(self):
+        lines = (f"123 scrcpy -s {self.T} --no-video --no-audio "
+                 "--keyboard=uhid\n"
+                 f"456 scrcpy -s {self.T} --max-fps=60\n"
+                 "789 scrcpy -s 10.0.0.2:5555 --no-video\n")
+        with mock.patch.object(adbtray, "IS_WINDOWS", False), \
+             mock.patch.object(adbtray, "sh", return_value=lines), \
+             mock.patch("os.kill") as kill:
+            self.assertTrue(adbtray.stop_input(self.T))
+            kill.assert_called_once_with(123, 15)
+            kill.reset_mock()
+            self.assertTrue(adbtray.stop_input())
+            self.assertEqual(sorted(c.args[0] for c in kill.call_args_list),
+                             [123, 789])
+        with mock.patch.object(adbtray, "IS_WINDOWS", False), \
+             mock.patch.object(adbtray, "sh", return_value=""):
+            self.assertFalse(adbtray.stop_input(self.T))
+            self.assertFalse(adbtray.input_running(self.T))
+
+    def test_menu_and_cli_parity(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "tray", "adbtray.py"),
+                  encoding="utf-8") as f:
+            tr_src = f.read()
+        for token in ("toggle_input_mode", "input_argv", "stop_input",
+                      "getwindowpid",
+                      "Input only: mouse + keyboard, no screen"):
+            self.assertIn(token, tr_src)
+        with open(os.path.join(root, "scripts", "adbconnect.sh"),
+                  encoding="utf-8") as f:
+            sh_src = f.read()
+        for token in ("action_input", "input_target", "input_session_pids",
+                      "launch_otg", "focus_input_window", "getwindowpid",
+                      "--always-on-top", "--no-video", "--otg"):
+            self.assertIn(token, sh_src)
+        with open(os.path.join(root, "scripts", "adbconnect.ps1"),
+                  encoding="utf-8") as f:
+            ps_src = f.read()
+        for token in ("Invoke-Input", "Resolve-InputTarget",
+                      "Get-ScrcpySessions", "--always-on-top",
+                      "--no-video", "Otg"):
+            self.assertIn(token, ps_src)
+
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+
+def _read(*parts):
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
+        return f.read()
+
+
+def _modern_bash():
+    """Path of a bash >= 4 to run extracted functions, else None.
+
+    Windows is skipped on purpose: `bash` there may resolve to WSL. macOS
+    ships bash 3.2, which the script does not support either.
+    """
+    import shutil
+    import subprocess
+    if os.name == "nt":
+        return None
+    path = shutil.which("bash")
+    if not path:
+        return None
+    try:
+        out = subprocess.run([path, "-c", "echo ${BASH_VERSINFO[0]}"],
+                             capture_output=True, text=True, timeout=10)
+        return path if int(out.stdout.strip() or 0) >= 4 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+BASH = _modern_bash()
+
+
+def sh_functions(*names):
+    """Source text of the named functions, cut out of adbconnect.sh."""
+    src = _read("scripts", "adbconnect.sh")
+    out = []
+    for name in names:
+        m = re.search(r"^%s\(\) \{.*?^\}\n" % re.escape(name), src,
+                      re.S | re.M)
+        if not m:
+            raise AssertionError(f"function {name} not found")
+        out.append(m.group(0))
+    return "\n".join(out)
+
+
+def run_bash(script):
+    import subprocess
+    prelude = "set -uo pipefail\nIFS=$'\\n\\t'\n"
+    return subprocess.run([BASH, "-c", prelude + script],
+                          capture_output=True, text=True, timeout=30)
+
+
+class TransportPolicyTests(unittest.TestCase):
+    """Who carries the video: both / USB only / Wi-Fi only / nothing."""
+
+    U, N = "R5CX15D4P7P", "192.168.100.100:41219"
+
+    def test_matrix_python(self):
+        p = adbtray.pick_transport
+        # auto: USB first, then wireless, else nothing
+        self.assertEqual(p("auto", self.U, self.N), self.U)
+        self.assertEqual(p("auto", self.U, ""), self.U)
+        self.assertEqual(p("auto", "", self.N), self.N)
+        self.assertIsNone(p("auto", "", ""))
+        # a forced link never falls back silently
+        self.assertEqual(p("usb", self.U, self.N), self.U)
+        self.assertIsNone(p("usb", "", self.N))
+        self.assertEqual(p("wifi", self.U, self.N), self.N)
+        self.assertIsNone(p("wifi", self.U, ""))
+
+    def test_defaults(self):
+        d = adbtray.DEFAULT_SETTINGS
+        self.assertEqual(d["transport"], "auto")
+        self.assertIn(d["transport"], adbtray.TRANSPORT_MODES)
+        self.assertTrue(d["failover"])
+        self.assertEqual(
+            adbtray.display_spec(d["desktop_size"], d["desktop_dpi"]),
+            "1920x1080/160")
+
+    def test_sessions_are_per_physical_phone_and_exact(self):
+        rows = [
+            f"10 scrcpy -s {self.N} --window-title SM ({self.N})",
+            f"11 scrcpy -s {self.U} --no-video --keyboard=uhid",
+            f"12 scrcpy -s {self.U} --new-display=1920x1080/160",
+            "13 scrcpy -s 192.168.100.100:412190",
+        ]
+        both = (self.U, self.N)
+        self.assertEqual(
+            [r.split()[0] for r in
+             adbtray.phone_sessions(both, ("mirror",), rows)], ["10"])
+        self.assertEqual(
+            [r.split()[0] for r in
+             adbtray.phone_sessions(both, ("input",), rows)], ["11"])
+        self.assertEqual(
+            [r.split()[0] for r in
+             adbtray.phone_sessions(both, ("desktop",), rows)], ["12"])
+        # a USB-only lookup still finds the mirror opened over Wi-Fi when
+        # the Wi-Fi name is passed as a peer, and never the 412190 row
+        self.assertEqual(
+            adbtray.phone_sessions(("192.168.100.100:41219",),
+                                   ("mirror",), rows[3:]), [])
+
+    def test_session_kind(self):
+        k = adbtray.session_kind
+        self.assertEqual(k("1 scrcpy -s X"), "mirror")
+        self.assertEqual(k("1 scrcpy -s X --no-video"), "input")
+        self.assertEqual(k("1 scrcpy -s X --new-display"), "desktop")
+        self.assertEqual(k('1 "scrcpy.exe" -s X "--new-display=800x600/120"'),
+                         "desktop")
+
+    def test_cli_parity(self):
+        sh_src = _read("scripts", "adbconnect.sh")
+        for token in ("pick_transport", "device_links", "resolve_links",
+                      "rows_for_targets", "session_kind_filter",
+                      "supervise_session", "should_failover", "--transport",
+                      "--no-failover", "ADBC_TRANSPORT", "ADBC_FAILOVER",
+                      "action_links"):
+            self.assertIn(token, sh_src)
+        ps_src = _read("scripts", "adbconnect.ps1")
+        for token in ("Select-Transport", "Get-DeviceLinks",
+                      "Resolve-VideoTarget", "Get-PhoneSessions",
+                      "[ValidateSet('auto', 'usb', 'wifi')]", "Show-Links"):
+            self.assertIn(token, ps_src)
+
+    def test_adb_probes_never_eat_a_loop_stdin(self):
+        """`adb shell` forwards stdin; inside `while read` it swallowed the
+        rest of the device list, so adbq must close stdin."""
+        src = _read("scripts", "adbconnect.sh")
+        line = next(ln for ln in src.splitlines() if ln.startswith("adbq()"))
+        self.assertIn("</dev/null", line)
+
+
+class VirtualDisplayTests(unittest.TestCase):
+    """desktop mode: scrcpy 3.0+ --new-display, a DeX-like second screen."""
+
+    T = "R5CX15D4P7P"
+
+    def test_display_spec_bounds(self):
+        s = adbtray.display_spec
+        self.assertEqual(s("1920x1080", 160), "1920x1080/160")
+        self.assertEqual(s(" 2560x1440 ", "240"), "2560x1440/240")
+        self.assertEqual(s("320x320", 72), "320x320/72")
+        self.assertEqual(s("7680x4320", 640), "7680x4320/640")
+        for size, dpi in (("100x100", 160), ("1920x1080", 71),
+                          ("1920x1080", 641), ("1920*1080", 160),
+                          ("1920x1080;reboot", 160), ("", 160),
+                          ("9999x1080", 160), ("1920x1080", "abc"),
+                          (None, None)):
+            self.assertIsNone(s(size, dpi), (size, dpi))
+
+    def test_conflicting_user_flags(self):
+        c = adbtray.desktop_conflict
+        self.assertEqual(c("--display-id=2"), "--display-id=2")
+        self.assertEqual(c("--max-fps 30 --display-id 1"), "--display-id")
+        self.assertEqual(c("--no-video"), "--no-video")
+        self.assertEqual(c("--otg"), "--otg")
+        self.assertEqual(c("--video-source=camera"), "--video-source=camera")
+        self.assertEqual(c("-b 8M --no-audio --video-source=display"), "")
+
+    def _argv(self, user=""):
+        with mock.patch.object(adbtray, "low_latency_flags",
+                               return_value=["--max-fps=60"]), \
+             mock.patch.object(adbtray, "hid_flags",
+                               return_value=["--keyboard=uhid"]):
+            return adbtray.desktop_argv(self.T, user, "1920x1080/160")
+
+    def test_argv_merges_profile_and_user_last(self):
+        argv = self._argv("--no-audio")
+        self.assertEqual(argv[:3], ["scrcpy", "-s", self.T])
+        self.assertIn("--new-display=1920x1080/160", argv)
+        self.assertIn("--max-fps=60", argv)
+        self.assertIn("--keyboard=uhid", argv)
+        self.assertEqual(argv[-1], "--no-audio")
+        # never a screen-off or a control-only flag on a desktop
+        for bad in ("-S", "--no-video", "--display-id"):
+            self.assertNotIn(bad, argv)
+
+    def _dex(self, user="", version=(3, 3), enabled=True):
+        with mock.patch.object(adbtray, "S") as s, \
+             mock.patch.object(adbtray, "scrcpy_version",
+                               return_value=version):
+            s.get.side_effect = \
+                lambda k: enabled if k == "dex_profile" else None
+            return adbtray.dex_flags(user)
+
+    def test_dex_profile_gates_each_flag_on_its_scrcpy_version(self):
+        self.assertEqual(self._dex(version=(3, 0)),
+                         ["--mouse-bind=++++:bhsn"])
+        self.assertEqual(self._dex(version=(3, 1)),
+                         ["--mouse-bind=++++:bhsn", "--no-vd-destroy-content"])
+        self.assertEqual(self._dex(version=(3, 3)),
+                         ["--mouse-bind=++++:bhsn", "--no-vd-destroy-content",
+                          "--display-ime-policy=local"])
+
+    def test_dex_profile_steps_aside_for_the_user(self):
+        self.assertEqual(
+            self._dex("--mouse-bind=bhsn --display-ime-policy=hide "
+                      "--no-vd-destroy-content"), [])
+        self.assertEqual(self._dex(enabled=False), [])
+        self.assertTrue(adbtray.DEFAULT_SETTINGS["dex_profile"])
+
+    def test_argv_carries_the_dex_profile(self):
+        with mock.patch.object(adbtray, "low_latency_flags", return_value=[]), \
+             mock.patch.object(adbtray, "hid_flags", return_value=[]), \
+             mock.patch.object(adbtray, "dex_flags",
+                               return_value=["--mouse-bind=++++:bhsn"]):
+            argv = adbtray.desktop_argv(self.T, "", "1920x1080/160")
+        self.assertIn("--mouse-bind=++++:bhsn", argv)
+
+    def test_user_new_display_wins(self):
+        argv = self._argv("--new-display=1280x720/120")
+        self.assertEqual(
+            [a for a in argv if a.startswith("--new-display")],
+            ["--new-display=1280x720/120"])
+
+    def _launch(self, version=(3, 3), user="", running=(),
+                displays=([], [7]), exited=None, log="", freeform=True,
+                dex=True):
+        proc = mock.Mock()
+        proc.poll.return_value = exited
+        settings = dict(adbtray.DEFAULT_SETTINGS, dex_profile=dex, lang="en")
+        with mock.patch.object(adbtray, "scrcpy_version",
+                               return_value=version), \
+             mock.patch.object(adbtray, "phone_sessions",
+                               return_value=list(running)), \
+             mock.patch.object(adbtray, "low_latency_flags",
+                               return_value=[]), \
+             mock.patch.object(adbtray, "hid_flags", return_value=[]), \
+             mock.patch.object(adbtray, "scrcpy_display_ids",
+                               side_effect=list(displays)
+                               + [displays[-1]] * 30), \
+             mock.patch.object(adbtray, "_start_scrcpy_logged",
+                               return_value=proc) as spawn, \
+             mock.patch.object(adbtray, "_read_log_since",
+                               return_value=log), \
+             mock.patch.object(adbtray, "set_display_freeform",
+                               return_value=freeform) as ff, \
+             mock.patch.object(adbtray, "wait_for_dex",
+                               return_value=self.dex_present), \
+             mock.patch("time.sleep"), \
+             mock.patch.object(adbtray, "S") as s:
+            s.get.side_effect = settings.get
+            ok, msg = adbtray.launch_desktop(self.T, ("1.2.3.4:5555",), user)
+            self.last_msg, self.freeform = msg, ff
+            return ok, spawn
+
+    dex_present = True
+
+    def test_phone_without_dex_on_virtual_displays_is_told(self):
+        self.dex_present = False
+        ok, _ = self._launch()
+        self.assertTrue(ok)
+        self.assertIn("No DeX", self.last_msg)
+
+    def test_new_display_is_switched_to_freeform(self):
+        ok, spawn = self._launch(displays=([3], [3, 9]))
+        self.assertTrue(ok)
+        self.freeform.assert_called_once_with(self.T, 9)
+        self.assertIn("DeX", self.last_msg)
+
+    def test_plain_virtual_display_without_dex_profile(self):
+        ok, _ = self._launch(dex=False)
+        self.assertTrue(ok)
+        self.freeform.assert_not_called()
+
+    def test_refused_window_mode_is_reported_not_fatal(self):
+        ok, _ = self._launch(freeform=False)
+        self.assertTrue(ok)
+        self.assertIn("could not be set", self.last_msg)
+
+    def test_scrcpy_failure_surfaces_its_own_error(self):
+        ok, _ = self._launch(displays=([], []), exited=1,
+                             log="INFO: x\nERROR: Could not find ADB device "
+                                 "X:\nERROR: Server connection failed\n")
+        self.assertFalse(ok)
+        self.assertIn("Could not find ADB device", self.last_msg)
+        self.freeform.assert_not_called()
+
+    def test_version_gate_is_3_0(self):
+        ok, spawn = self._launch(version=(2, 7))
+        self.assertFalse(ok)
+        spawn.assert_not_called()
+        ok, spawn = self._launch(version=(3, 0))
+        self.assertTrue(ok)
+        spawn.assert_called_once()
+
+    def test_conflict_blocks_launch(self):
+        ok, spawn = self._launch(user="--display-id=1")
+        self.assertFalse(ok)
+        spawn.assert_not_called()
+
+    def test_one_desktop_per_phone(self):
+        ok, spawn = self._launch(running=["9 scrcpy -s 1.2.3.4:5555 "
+                                          "--new-display"])
+        self.assertTrue(ok)
+        spawn.assert_not_called()
+
+    def test_cli_parity(self):
+        sh_src = _read("scripts", "adbconnect.sh")
+        for token in ("action_desktop", "scrcpy_at_least 3 0", "desktop|dex)",
+                      "dex_flags", "--mouse-bind=++++:bhsn",
+                      "display_spec", "desktop_conflict", "--new-display=",
+                      "ADBC_DESKTOP_SIZE", "ADBC_DESKTOP_DPI", "--size",
+                      "--dpi"):
+            self.assertIn(token, sh_src)
+        ps_src = _read("scripts", "adbconnect.ps1")
+        for token in ("Invoke-Desktop", "Test-ScrcpyAtLeast 3 0", "'dex'",
+                      "--mouse-bind=++++:bhsn", "--no-vd-destroy-content",
+                      "Get-DisplaySpec", "--new-display=", "'desktop'"):
+            self.assertIn(token, ps_src)
+        tr_src = _read("tray", "adbtray.py")
+        self.assertIn("DeX desktop (virtual display)", tr_src)
+        self.assertIn("run_desktop", tr_src)
+
+
+class DexDisplayHelperTests(unittest.TestCase):
+    def test_new_display_id_takes_the_newest_fresh_one(self):
+        f = adbtray.new_display_id
+        self.assertEqual(f([3], [3, 9, 11]), 11)
+        self.assertIsNone(f([3], [3]))
+        self.assertIsNone(f([], []))
+
+    def test_scrcpy_display_ids_parse(self):
+        out = ('Displays:\n'
+               'Display id 0: DisplayInfo{"Built-in Screen", displayId 0}\n'
+               'Display id 26: DisplayInfo{"scrcpy", displayId 26}\n'
+               'Display id 30: DisplayInfo{"Other", displayId 30}\n'
+               # Android 13 indents the same lines
+               '  Display id 18: DisplayInfo{"scrcpy", displayId 18"}\n')
+        with mock.patch.object(adbtray, "sh", return_value=out) as sh:
+            self.assertEqual(adbtray.scrcpy_display_ids("T"), [26, 18])
+            self.assertEqual(sh.call_args[0][0][:3], ["adb", "-s", "T"])
+
+    ACTIVITIES = (
+        "Display #0 (activities from top to bottom):\n"
+        "  * Task{1 type=home I=com.sec.android.app.launcher/.activities."
+        "LauncherActivity}\n"
+        "Display #26 (activities from top to bottom):\n"
+        "  * Task{2 type=home I=com.sec.android.app.launcher/com.honeyspace."
+        "dexservice.SecondaryLauncher}\n"
+        "Display #18 (activities from top to bottom):\n"
+        "  * Task{3 type=home A=10153:com.sec.android.app.launcher}\n")
+
+    def test_dex_on_display(self):
+        self.assertTrue(adbtray.dex_on_display(self.ACTIVITIES, 26))
+        self.assertFalse(adbtray.dex_on_display(self.ACTIVITIES, 18))
+        self.assertFalse(adbtray.dex_on_display(self.ACTIVITIES, 0))
+        self.assertFalse(adbtray.dex_on_display("", 26))
+
+    def test_first_scrcpy_error_names_the_cause(self):
+        self.assertEqual(adbtray.first_scrcpy_error(
+            "INFO: a\nERROR: cause\nERROR: effect\n"), "cause")
+        self.assertEqual(adbtray.first_scrcpy_error("INFO: fine"), "")
+
+    def test_set_display_freeform_reads_the_mode_back(self):
+        replies = ["", "display windowing mode=freeform for displayId=9"]
+        with mock.patch.object(adbtray, "sh", side_effect=replies) as sh:
+            self.assertTrue(adbtray.set_display_freeform("T", 9))
+            first = sh.call_args_list[0][0][0]
+            self.assertEqual(first[-4:], ["set-display-windowing-mode",
+                                          "-d", "9", "5"])
+        with mock.patch.object(adbtray, "sh",
+                               side_effect=["", "mode=fullscreen"]):
+            self.assertFalse(adbtray.set_display_freeform("T", 9))
+
+    def test_cli_and_windows_parity(self):
+        sh_src = _read("scripts", "adbconnect.sh")
+        for token in ("finish_desktop", "set-display-windowing-mode",
+                      "first_scrcpy_error", "new_display_id", "--notify",
+                      "notify-send"):
+            self.assertIn(token, sh_src)
+        ps_src = _read("scripts", "adbconnect.ps1")
+        for token in ("Complete-Desktop", "Get-ScrcpyDisplayIds",
+                      "set-display-windowing-mode", "-PassThru"):
+            self.assertIn(token, ps_src)
+
+    def test_installer_adds_and_uninstaller_removes_launchers(self):
+        inst, uninst = _read("install.sh"), _read("uninstall.sh")
+        for name in ("awm-tray.desktop", "awm-dex.desktop"):
+            self.assertIn(name, inst)
+            self.assertIn(name, uninst)
+        self.assertIn('dex --notify', inst)
+
+
+class DexHdmiTests(unittest.TestCase):
+    """Full DeX through an HDMI capture card: picture + UHID input + sound."""
+
+    WEBCAM = ("/dev/video0", "USB 2.0 Camera: USB Camera", "0")
+    WEBCAM_META = ("/dev/video1", "USB 2.0 Camera: USB Camera", "1")
+    CARD = ("/dev/video2", "USB Video: USB Video", "0")
+    CARD_META = ("/dev/video3", "USB Video: USB Video", "1")
+
+    def test_a_webcam_is_never_picked_by_itself(self):
+        pick = adbtray.pick_capture_device
+        self.assertIsNone(pick([self.WEBCAM, self.WEBCAM_META]))
+        self.assertEqual(pick([self.WEBCAM, self.WEBCAM_META, self.CARD,
+                               self.CARD_META]), "/dev/video2")
+        self.assertIsNone(pick([self.CARD_META]))       # metadata node only
+        for name in ("Cam Link 4K", "MS2130 Capture", "UGREEN 25854",
+                     "AVerMedia Live Gamer", "HDMI to USB"):
+            self.assertEqual(pick([("/dev/video4", name, "0")]),
+                             "/dev/video4", name)
+        self.assertIsNone(pick([("/dev/video4", "Integrated Webcam", "0")]))
+
+    def test_named_device_is_taken_as_is(self):
+        pick = adbtray.pick_capture_device
+        self.assertEqual(pick([self.WEBCAM], "/dev/video0"), "/dev/video0")
+        self.assertIsNone(pick([self.WEBCAM], "/dev/video9"))
+
+    def test_capture_devices_reads_sysfs(self):
+        with tempfile.TemporaryDirectory() as root:
+            for node, name, idx in (("video0", "Cam", "0"),
+                                    ("video2", "USB Video", "0")):
+                os.makedirs(os.path.join(root, node))
+                with open(os.path.join(root, node, "name"), "w") as f:
+                    f.write(name + "\n")
+                with open(os.path.join(root, node, "index"), "w") as f:
+                    f.write(idx + "\n")
+            self.assertEqual(adbtray.capture_devices(root),
+                             [("/dev/video0", "Cam", "0"),
+                              ("/dev/video2", "USB Video", "0")])
+        self.assertEqual(adbtray.capture_devices("/nonexistent"), [])
+
+    def test_viewer_attempts_go_from_best_to_defaults(self):
+        a0 = adbtray.hdmi_viewer_argv("/dev/video2", "1920x1080", 60, 0)
+        self.assertEqual(a0[0], "ffplay")
+        for token in ("nobuffer", "low_delay", "-framedrop", "mjpeg",
+                      "1920x1080", "60", adbtray.HDMI_TITLE):
+            self.assertIn(token, a0)
+        self.assertEqual(a0[-2:], ["-i", "/dev/video2"])
+        a1 = adbtray.hdmi_viewer_argv("/dev/video2", "1920x1080", 60, 1)
+        self.assertNotIn("mjpeg", a1)
+        self.assertIn("1920x1080", a1)
+        a2 = adbtray.hdmi_viewer_argv("/dev/video2", "1920x1080", 60, 2)
+        self.assertNotIn("-video_size", a2)
+
+    def test_input_session_brings_mouse_keyboard_and_sound(self):
+        argv = adbtray.hdmi_input_argv("T")
+        for token in ("--no-video", "--keyboard=uhid", "--mouse=uhid",
+                      "--audio-buffer=20"):
+            self.assertIn(token, argv)
+        self.assertNotIn("--no-audio", argv)
+
+    def test_hdmi_pids_only_our_processes(self):
+        rows = [f"10 /usr/bin/ffplay -window_title {adbtray.HDMI_TITLE}",
+                f"11 scrcpy -s T --window-title {adbtray.HDMI_TITLE} input (T)",
+                f"12 bash -c echo {adbtray.HDMI_TITLE}",
+                "13 ffplay other.mp4"]
+        self.assertEqual(adbtray.hdmi_pids(rows), [10, 11])
+
+    def _toggle(self, devices=(), running=(), polls=(None,), ffplay=True,
+                version=(3, 3)):
+        procs = []
+        for rc in polls:
+            p = mock.Mock()
+            p.poll.return_value = rc
+            procs.append(p)
+        settings = dict(adbtray.DEFAULT_SETTINGS, lang="en")
+        with mock.patch.object(adbtray.sys, "platform", "linux"), \
+             mock.patch.object(adbtray, "hdmi_pids",
+                               return_value=list(running)), \
+             mock.patch.object(adbtray.shutil, "which",
+                               return_value="/usr/bin/ffplay" if ffplay
+                               else None), \
+             mock.patch.object(adbtray, "capture_devices",
+                               return_value=list(devices)), \
+             mock.patch.object(adbtray, "_start_scrcpy_logged",
+                               side_effect=procs + [mock.Mock()]) as start, \
+             mock.patch.object(adbtray, "_read_log_since",
+                               return_value="\n[v4l2] Cannot open\n"), \
+             mock.patch.object(adbtray, "scrcpy_version",
+                               return_value=version), \
+             mock.patch.object(adbtray, "_focus_input_window"), \
+             mock.patch.object(adbtray.threading, "Thread"), \
+             mock.patch("os.kill") as kill, \
+             mock.patch("time.sleep"), \
+             mock.patch.object(adbtray, "S") as s:
+            s.get.side_effect = settings.get
+            ok, msg = adbtray.toggle_dex_hdmi("T")
+            return ok, msg, start, kill
+
+    def test_toggle_stops_a_running_session(self):
+        ok, msg, start, kill = self._toggle(running=[10, 11])
+        self.assertTrue(ok)
+        self.assertEqual(sorted(c.args[0] for c in kill.call_args_list),
+                         [10, 11])
+        start.assert_not_called()
+
+    def test_no_card_lists_what_was_seen(self):
+        ok, msg, start, _ = self._toggle(devices=[self.WEBCAM])
+        self.assertFalse(ok)
+        self.assertIn("USB 2.0 Camera", msg)
+        start.assert_not_called()
+
+    def test_missing_ffplay_is_reported(self):
+        ok, msg, _, _ = self._toggle(devices=[self.CARD], ffplay=False)
+        self.assertFalse(ok)
+        self.assertIn("ffplay", msg)
+
+    def test_viewer_falls_back_then_reports_the_error(self):
+        ok, msg, start, _ = self._toggle(devices=[self.CARD],
+                                         polls=(1, 1, 1))
+        self.assertFalse(ok)
+        self.assertEqual(start.call_count, 3)
+        self.assertIn("Cannot open", msg)
+
+    def test_viewer_then_input_session(self):
+        ok, msg, start, _ = self._toggle(devices=[self.CARD], polls=(1, None))
+        self.assertTrue(ok)
+        argvs = [c.args[0] for c in start.call_args_list]
+        self.assertEqual(argvs[0][0], "ffplay")
+        self.assertIn("mjpeg", argvs[0])
+        self.assertNotIn("mjpeg", argvs[1])       # fell back once
+        self.assertEqual(argvs[2][:3], ["scrcpy", "-s", "T"])
+
+    def test_old_scrcpy_gives_picture_only(self):
+        ok, msg, start, _ = self._toggle(devices=[self.CARD],
+                                         version=(2, 3))
+        self.assertTrue(ok)
+        self.assertIn("Picture only", msg)
+        self.assertEqual(start.call_count, 1)
+
+    def test_not_linux(self):
+        with mock.patch.object(adbtray.sys, "platform", "win32"), \
+             mock.patch.object(adbtray, "S") as s:
+            s.get.side_effect = dict(adbtray.DEFAULT_SETTINGS,
+                                     lang="en").get
+            ok, msg = adbtray.toggle_dex_hdmi("T")
+        self.assertFalse(ok)
+        self.assertIn("Linux", msg)
+
+    def test_cli_parity(self):
+        sh_src = _read("scripts", "adbconnect.sh")
+        for token in ("action_dex_hdmi", "pick_capture_device",
+                      "hdmi_viewer_argv", "dex-hdmi|hdmi)", "--capture",
+                      "ADBC_CAPTURE_DEVICE", "--audio-buffer=20"):
+            self.assertIn(token, sh_src)
+        self.assertIn("Full DeX via HDMI capture", _read("tray", "adbtray.py"))
+
+
+class UpdaterTests(unittest.TestCase):
+    """In-app updates: each install kind refuses rather than guesses."""
+
+    def test_install_kind(self):
+        with mock.patch.object(adbtray.sys, "frozen", True, create=True):
+            self.assertEqual(adbtray.install_kind(), "binary")
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.object(adbtray.shutil, "which",
+                                   return_value="/usr/bin/git"):
+                self.assertEqual(adbtray.install_kind(root), "source")
+                os.makedirs(os.path.join(root, ".git"))
+                self.assertEqual(adbtray.install_kind(root), "git")
+            with mock.patch.object(adbtray.shutil, "which",
+                                   return_value=None):
+                self.assertEqual(adbtray.install_kind(root), "source")
+
+    REL = {"tag": "v15.0.0", "url": "u", "assets": [
+        {"name": "ADBWirelessTray-linux-x64", "size": 5,
+         "browser_download_url": "L", "digest": "sha256:" + "ab" * 32},
+        {"name": "ADBWirelessTray-windows-x64.exe", "size": 7,
+         "browser_download_url": "W"},
+    ]}
+
+    def test_pick_release_asset_per_platform(self):
+        self.assertEqual(adbtray.pick_release_asset(self.REL, "linux"),
+                         ("L", 5, "ab" * 32))
+        self.assertEqual(adbtray.pick_release_asset(self.REL, "win32"),
+                         ("W", 7, ""))
+        self.assertIsNone(adbtray.pick_release_asset(self.REL, "darwin"))
+
+    def _git_run(self, status="", branch="main", fetch=0, merge=0):
+        def run(root, *args, timeout=60):
+            if args[0] == "status":
+                return mock.Mock(stdout=status, returncode=0)
+            if args[0] == "rev-parse":
+                return mock.Mock(stdout=branch + "\n", returncode=0)
+            if args[0] == "fetch":
+                return mock.Mock(stdout="", returncode=fetch)
+            if args[0] == "merge":
+                self.merged = args
+                return mock.Mock(stdout="", returncode=merge)
+            raise AssertionError(args)
+        return run
+
+    def _git_update(self, **kw):
+        self.merged = None
+        with mock.patch.object(adbtray, "_git", side_effect=self._git_run(**kw)), \
+             mock.patch.object(adbtray, "S") as s:
+            s.get.side_effect = dict(adbtray.DEFAULT_SETTINGS, lang="en").get
+            return adbtray.git_update("v15.0.0", "/repo")
+
+    def test_git_update_fast_forwards_to_the_tag(self):
+        ok, msg = self._git_update()
+        self.assertTrue(ok)
+        self.assertEqual(self.merged, ("merge", "--ff-only", "v15.0.0"))
+
+    def test_git_update_refuses_local_edits_other_branch_and_divergence(self):
+        self.assertIn("local edits", self._git_update(status=" M x")[1])
+        self.assertIsNone(self.merged)
+        self.assertIn("feature", self._git_update(branch="feature")[1])
+        self.assertIn("GitHub", self._git_update(fetch=1)[1])
+        ok, msg = self._git_update(merge=1)
+        self.assertFalse(ok)
+        self.assertIn("diverged", msg)
+
+    def _binary(self, payload, size, sha=""):
+        import hashlib
+        import io
+        rel = {"tag": "v15.0.0", "assets": [{
+            "name": adbtray.RELEASE_ASSETS["linux"], "size": size,
+            "browser_download_url": "https://example.invalid/app",
+            "digest": ("sha256:" + sha) if sha else ""}]}
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "app")
+            with open(exe, "wb") as f:
+                f.write(b"old")
+            opener = mock.MagicMock()
+            opener.return_value.__enter__.return_value = io.BytesIO(payload)
+            with mock.patch.object(adbtray.sys, "platform", "linux"), \
+                 mock.patch.object(adbtray, "IS_WINDOWS", False), \
+                 mock.patch.object(adbtray, "S") as s:
+                s.get.side_effect = dict(adbtray.DEFAULT_SETTINGS,
+                                         lang="en").get
+                ok, msg = adbtray.binary_update(rel, exe=exe, opener=opener)
+            with open(exe, "rb") as f:
+                content = f.read()
+            leftovers = os.listdir(d)
+        self.good_sha = hashlib.sha256(b"new!!").hexdigest()
+        return ok, msg, content, leftovers
+
+    def test_binary_update_swaps_a_verified_download(self):
+        import hashlib
+        sha = hashlib.sha256(b"new!!").hexdigest()
+        ok, msg, content, left = self._binary(b"new!!", 5, sha)
+        self.assertTrue(ok)
+        self.assertEqual(content, b"new!!")
+        self.assertEqual(left, ["app"])
+
+    def test_binary_update_keeps_the_old_build_on_a_bad_download(self):
+        for payload, size, sha in ((b"new!!", 9, ""), (b"", 0, ""),
+                                   (b"new!!", 5, "00" * 32)):
+            ok, msg, content, left = self._binary(payload, size, sha)
+            self.assertFalse(ok, (payload, size, sha))
+            self.assertIn("corrupt", msg)
+            self.assertEqual(content, b"old")
+            self.assertEqual(left, ["app"])
+
+    def test_restart_argv_marks_the_restart_once(self):
+        with mock.patch.object(adbtray.sys, "argv",
+                               ["adbtray.py", "--restarted", "-x"]):
+            argv = adbtray.restart_argv()
+        self.assertEqual(argv.count("--restarted"), 1)
+        self.assertIn("-x", argv)
+        self.assertEqual(argv[0], sys.executable)
+
+    def test_update_section_comes_first_only_when_available(self):
+        self.assertNotEqual(adbtray.main_menu_sections()[0][0], "update")
+        secs = adbtray.main_menu_sections("v15.0.0")
+        self.assertEqual(secs[0][0], "update")
+        self.assertEqual([i[0] for i in secs[0][1]],
+                         ["update_now", "whats_new"])
+        tools = dict(adbtray.main_menu_sections())["tools"]
+        self.assertIn("check_updates", [i[0] for i in tools])
+
+
+class ReleaseGateTests(unittest.TestCase):
+    """tests/check_release.py: CI and the release workflow both run it."""
+
+    def _mod(self):
+        spec = importlib.util.spec_from_file_location(
+            "check_release", os.path.join(ROOT, "tests", "check_release.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_repository_is_consistent(self):
+        problems, version = self._mod().check()
+        self.assertEqual(problems, [])
+        self.assertEqual(version, adbtray.__version__)
+
+    def test_wrong_tag_and_disagreeing_files_are_caught(self):
+        mod = self._mod()
+        problems, _ = mod.check("v0.0.1")
+        self.assertTrue(any("does not match" in p for p in problems))
+        with mock.patch.object(mod, "versions", return_value={
+                "a": "15.0.0", "b": "14.9.9"}):
+            problems, _ = mod.check()
+        self.assertTrue(any("disagree" in p for p in problems))
+
+    def test_changelog_section_extraction(self):
+        text = "# C\n\n## 2.0.0 - d\n\nnew\n\n## 1.0.0 - d\n\nold\n"
+        mod = self._mod()
+        self.assertEqual(mod.changelog_section("2.0.0", text), "new")
+        self.assertEqual(mod.changelog_section("1.0.0", text), "old")
+        self.assertIsNone(mod.changelog_section("3.0.0", text))
+
+    def test_workflows_run_the_gate(self):
+        self.assertIn("tests/check_release.py",
+                      _read(".github", "workflows", "ci.yml"))
+        rel = _read(".github", "workflows", "release.yml")
+        self.assertIn('check_release.py "$GITHUB_REF_NAME"', rel)
+        self.assertIn("body_path: release_notes.md", rel)
+        self.assertIn("needs: verify", rel)
+
+
+class MenuLayoutTests(unittest.TestCase):
+    """The tray menu is built from ordered data, not added ad hoc."""
+
+    def _keys(self, items):
+        out = []
+        for it in items:
+            out.append(it[0])
+            if len(it) > 2:
+                out += self._keys(it[2])
+        return out
+
+    def test_main_menu_groups_and_order(self):
+        secs = adbtray.main_menu_sections()
+        self.assertEqual([name for name, _ in secs],
+                         ["connect", "apps", "tools", "app"])
+        connect = secs[0][1]
+        self.assertEqual([i[0] for i in connect],
+                         ["reconnect_all", "add_device", "disconnect_all"])
+        self.assertEqual([i[0] for i in connect[1][2]],
+                         ["usb_connect", "pair_code", "pair_qr"])
+        self.assertEqual(secs[-1][1][0][0], "quit")
+
+    def test_hdmi_entry_only_on_linux(self):
+        row = {"usb_target": "U", "net_target": "N"}
+        on = adbtray.device_menu_sections(row, linux=True)
+        self.assertEqual([i[0] for i in on[0][1]],
+                         ["mirror", "dex", "dex_hdmi", "screen_off",
+                          "screen_on"])
+        off = adbtray.device_menu_sections(row, linux=False)
+        self.assertNotIn("dex_hdmi", [i[0] for i in off[0][1]])
+
+    def test_device_menu_groups_and_order(self):
+        row = {"usb_target": "U", "net_target": "N"}
+        secs = adbtray.device_menu_sections(row, linux=False)
+        self.assertEqual([[i[0] for i in items] for _, items in secs], [
+            ["mirror", "dex", "screen_off", "screen_on"],
+            ["input", "kbd_settings"],
+            ["screenshot", "record"],
+            ["info", "rename", "disconnect"]])
+
+    def test_link_action_depends_on_the_transport(self):
+        usb_only = adbtray.device_menu_sections(
+            {"usb_target": "U", "net_target": ""})
+        self.assertEqual([i[0] for i in usb_only[-1][1]][-1], "to_wireless")
+
+    def test_every_key_has_a_handler(self):
+        src = _read("tray", "adbtray.py")
+        keys = self._keys(sum((items for _, items in
+                               adbtray.main_menu_sections()), []))
+        keys += self._keys(sum((items for _, items in
+                                adbtray.device_menu_sections(
+                                    {"usb_target": "U", "net_target": ""},
+                                    linux=True)),
+                               []))
+        keys += ["disconnect"]
+        for k in keys:
+            if k == "add_device":
+                continue            # a submenu, not an action
+            self.assertIn(f'"{k}":', src, k)
+
+    def test_device_rows_are_stable_and_grouped(self):
+        rows = [
+            {"online": False, "state": None, "label": "a-off",
+             "known_target": "1"},
+            {"online": True, "state": "device", "label": "Zed",
+             "target": "2"},
+            {"online": False, "state": "unauthorized", "label": "b-auth",
+             "target": "3"},
+            {"online": True, "state": "device", "label": "alpha",
+             "target": "4"},
+        ]
+        self.assertEqual([r["label"] for r in
+                          adbtray.ordered_device_rows(rows)],
+                         ["alpha", "Zed", "b-auth", "a-off"])
+
+
+class ShellTranslationTests(unittest.TestCase):
+    def test_every_key_exists_in_both_languages(self):
+        src = _read("scripts", "adbconnect.sh")
+
+        def keys(name):
+            block = re.search(r"declare -A %s=\((.*?)\n\)" % name, src, re.S)
+            return set(re.findall(r"^\s+\[(\w+)\]=", block.group(1), re.M))
+
+        ar, en = keys("T_AR"), keys("T_EN")
+        self.assertEqual(ar - en, set())
+        self.assertEqual(en - ar, set())
+        for k in ("via_usb_dual", "failover", "desktop_old", "desktop_bad",
+                  "transport_missing", "links_row"):
+            self.assertIn(k, en)
+
+
+@unittest.skipUnless(BASH, "needs bash >= 4 (not run on Windows/macOS 3.2)")
+class ShellPureLogicTests(unittest.TestCase):
+    """The new shell decisions, run for real in bash - no device needed."""
+
+    def test_pick_transport_matrix(self):
+        script = sh_functions("pick_transport") + r"""
+for c in "auto U N" "auto U -" "auto - N" "auto - -" \
+         "usb U N" "usb - N" "wifi U N" "wifi U -"; do
+    IFS=' ' read -r m u n <<<"$c"
+    [[ "$u" == - ]] && u=""; [[ "$n" == - ]] && n=""
+    if r=$(pick_transport "$m" "$u" "$n"); then echo "$c=$r"
+    else echo "$c=NONE"; fi
+done
+"""
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), [
+            "auto", "U", "N=U", "auto", "U", "-=U", "auto", "-", "N=N",
+            "auto", "-", "-=NONE", "usb", "U", "N=U", "usb", "-", "N=NONE",
+            "wifi", "U", "N=N", "wifi", "U", "-=NONE"])
+
+    def test_display_spec(self):
+        script = sh_functions("display_spec") + r"""
+for c in "1920x1080 160" "0320x0320 072" "100x100 160" "1920x1080 641" \
+         "1920x1080;id 160" "1920x1080 16a"; do
+    IFS=' ' read -r a b <<<"$c"
+    display_spec "$a" "$b" || printf 'BAD'
+    echo
+done
+"""
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split("\n")[:6], [
+            "1920x1080/160", "320x320/72", "BAD", "BAD", "BAD", "BAD"])
+
+    def test_desktop_conflict(self):
+        script = sh_functions("desktop_conflict") + r"""
+desktop_conflict "--max-fps 30 --display-id=2" && echo
+desktop_conflict "--no-video" && echo
+desktop_conflict "-b 8M --no-audio" || echo NONE
+desktop_conflict "" || echo NONE
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.split(),
+                         ["--display-id=2", "--no-video", "NONE", "NONE"])
+
+    def test_session_rows_match_exact_target_and_kind(self):
+        script = sh_functions("rows_for_targets", "session_kind_filter") + \
+            r"""
+rows='10 scrcpy -s 1.2.3.4:5555 --window-title A (1.2.3.4:5555)
+11 scrcpy -s 1.2.3.4:55551
+12 scrcpy -s USB1 --no-video --mouse=uhid
+13 scrcpy -s USB1 --new-display=1920x1080/160
+14 scrcpy -s OTHER'
+echo "M:$(rows_for_targets USB1 "" 1.2.3.4:5555 <<<"$rows" \
+    | session_kind_filter "mirror input" | awk '{printf "%s,", $1}')"
+echo "D:$(rows_for_targets USB1 1.2.3.4:5555 <<<"$rows" \
+    | session_kind_filter desktop | awk '{printf "%s,", $1}')"
+"""
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ["M:10,12,", "D:13,"])
+
+    def test_new_display_id(self):
+        script = sh_functions("new_display_id") + r"""
+new_display_id "3 5" $'3\n5\n9\n11' || echo NONE
+new_display_id "3" "3" || echo NONE
+new_display_id "" "" || echo NONE
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.split(), ["11", "NONE", "NONE"])
+
+    def test_scrcpy_display_ids_parse_both_android_formats(self):
+        script = sh_functions("scrcpy_display_ids") + r"""
+adbq() { printf '%s\n' 'Displays:' \
+    'Display id 0: DisplayInfo{"Built-in Screen", displayId 0}' \
+    'Display id 26: DisplayInfo{"scrcpy", displayId 26}' \
+    '  Display id 18: DisplayInfo{"scrcpy", displayId 18"}' \
+    '  Display id 2: DisplayInfo{"Desktop", displayId 2}'; }
+scrcpy_display_ids T
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.split(), ["26", "18"])
+
+    def test_dex_on_display(self):
+        acts = DexDisplayHelperTests.ACTIVITIES
+        script = sh_functions("dex_on_display") + f"""
+acts={_shq(acts)}
+for d in 26 18 0; do dex_on_display $d <<<"$acts" && echo yes || echo no; done
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.split(), ["yes", "no", "no"])
+
+    def test_pick_capture_device(self):
+        rows = ("/dev/video0\tUSB 2.0 Camera: USB Camera\t0\n"
+                "/dev/video1\tUSB 2.0 Camera: USB Camera\t1\n"
+                "/dev/video2\tUSB Video: USB Video\t0\n")
+        webcam_only = "/dev/video0\tUSB 2.0 Camera: USB Camera\t0\n"
+        script = sh_functions("pick_capture_device") + f"""
+pick_capture_device auto <<<{_shq(rows)} || echo NONE
+pick_capture_device auto <<<{_shq(webcam_only)} || echo NONE
+pick_capture_device /dev/video0 <<<{_shq(webcam_only)} || echo NONE
+pick_capture_device /dev/video9 <<<{_shq(rows)} || echo NONE
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.split(),
+                         ["/dev/video2", "NONE", "/dev/video0", "NONE"])
+
+    def test_hdmi_viewer_argv(self):
+        script = sh_functions("hdmi_viewer_argv") + r"""
+HDMI_TITLE="AWM DeX HDMI"; HDMI_ARGV=()
+for n in 0 1 2; do
+    hdmi_viewer_argv $n /dev/video2 1920x1080 60
+    ( IFS=' '; echo "${#HDMI_ARGV[@]}|${HDMI_ARGV[*]}" )
+done
+"""
+        out = run_bash(script)
+        lines = out.stdout.strip().split("\n")
+        self.assertEqual(len(lines), 3)
+        self.assertIn("-input_format mjpeg -video_size 1920x1080 "
+                      "-framerate 60 -i /dev/video2", lines[0])
+        self.assertNotIn("mjpeg", lines[1])
+        self.assertTrue(lines[2].endswith("-f v4l2 -i /dev/video2"))
+        # the window title stays ONE argument despite its spaces
+        n0 = int(lines[0].split("|")[0])
+        self.assertEqual(n0, 27)
+
+    def test_newest_release_tag(self):
+        script = sh_functions("newest_release_tag") + r"""
+printf '%s\n' v13.0.9 v13.0.10 v14.0.1 v9.9.9 latest v15.0.0-rc1 \
+    | newest_release_tag
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.strip(), "v14.0.1")
+
+    def test_failover_only_on_a_real_unplug(self):
+        script = sh_functions("should_failover") + r"""
+for c in "2 false true" "2 true true" "2 false false" "0 false true" \
+         "143 false true" "1 false true"; do
+    IFS=' ' read -r a b d <<<"$c"
+    should_failover "$a" "$b" "$d" && echo yes || echo no
+done
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.split(),
+                         ["yes", "no", "no", "no", "no", "no"])
+
+    def _argv(self, kind, user="", target="R5CX15D4P7P", version="3.3.3",
+              dex="true"):
+        script = sh_functions("low_latency_flags", "scrcpy_at_least",
+                              "hid_flags", "user_has_option", "dex_flags",
+                              "build_scrcpy_argv") + f"""
+scrcpy() {{ echo "scrcpy {version} <https://github.com/Genymobile/scrcpy>"; }}
+LOW_LATENCY=true; HID_MODE=true; DEX_PROFILE={dex}; SCRCPY_ARGS={_shq(user)}
+SCRCPY_ARGV=()
+build_scrcpy_argv {kind} {target} "SM S928U1" 1920x1080/160
+printf '%s\\n' "${{SCRCPY_ARGV[@]}}"
+"""
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.rstrip("\n").split("\n")
+
+    def test_desktop_argv(self):
+        argv = self._argv("desktop", "--no-audio")
+        self.assertEqual(argv[:3], ["scrcpy", "-s", "R5CX15D4P7P"])
+        # the title keeps its spaces as ONE argument (no word splitting)
+        self.assertIn("SM S928U1 desktop (R5CX15D4P7P)", argv)
+        for token in ("--max-fps=60", "--audio-buffer=20",
+                      "--video-bit-rate=24M", "--keyboard=uhid",
+                      "--new-display=1920x1080/160"):
+            self.assertIn(token, argv)
+        self.assertEqual(argv[-1], "--no-audio")
+        self.assertNotIn("-S", argv)
+        for token in ("--mouse-bind=++++:bhsn", "--no-vd-destroy-content",
+                      "--display-ime-policy=local"):
+            self.assertIn(token, argv)
+
+    def test_dex_profile_version_gates_and_switch(self):
+        old = self._argv("desktop", version="3.0")
+        self.assertIn("--mouse-bind=++++:bhsn", old)
+        self.assertNotIn("--no-vd-destroy-content", old)
+        self.assertNotIn("--display-ime-policy=local", old)
+        off = self._argv("desktop", dex="false")
+        self.assertFalse(any(a.startswith("--mouse-bind") for a in off))
+        mine = self._argv("desktop", "--mouse-bind=bhsn")
+        self.assertEqual([a for a in mine if a.startswith("--mouse-bind")],
+                         ["--mouse-bind=bhsn"])
+        mirror = self._argv("mirror")
+        self.assertFalse(any(a.startswith("--mouse-bind") for a in mirror))
+
+    def test_desktop_respects_user_new_display_and_bitrate(self):
+        argv = self._argv("desktop", "--new-display=1280x720/120 -b 8M",
+                          target="1.2.3.4:5555")
+        self.assertEqual([a for a in argv if "--new-display" in a],
+                         ["--new-display=1280x720/120"])
+        self.assertFalse(any(a.startswith("--video-bit-rate") for a in argv))
+
+    def test_screen_off_and_mirror_argv(self):
+        off = self._argv("screen-off")
+        for token in ("-S", "-w", "--power-off-on-close"):
+            self.assertIn(token, off)
+        mirror = self._argv("mirror", target="1.2.3.4:5555")
+        self.assertIn("--video-bit-rate=12M", mirror)
+        self.assertFalse(any("--new-display" in a for a in mirror))
+        self.assertNotIn("-S", mirror)
+
+
+def _shq(value):
+    import shlex
+    return shlex.quote(value)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

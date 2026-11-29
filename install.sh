@@ -6,6 +6,7 @@
 #    ./install.sh                 install tray autostart only
 #    ./install.sh --with-watch    also install systemd auto-reconnect service
 #    ./install.sh --no-tray       skip tray autostart
+#  Linux also gets app-menu entries (tray, DeX desktop) to pin to the dock.
 # ==============================================================================
 set -euo pipefail
 
@@ -90,6 +91,12 @@ else
     warn "scrcpy not installed (optional, needed for screen mirroring): sudo apt install scrcpy"
 fi
 
+if command -v ffplay >/dev/null 2>&1; then
+    ok "ffplay: $(command -v ffplay)"
+else
+    warn "ffplay not installed (optional, needed for full DeX over an HDMI capture card): sudo apt install ffmpeg"
+fi
+
 chmod +x "$CLI" "$TRAY" 2>/dev/null || true
 
 XDG_AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
@@ -108,6 +115,38 @@ X-GNOME-Autostart-enabled=true
 X-GNOME-Autostart-Delay=5
 EOF
     ok "Tray autostart -> $XDG_AUTOSTART/adbtray.desktop"
+fi
+
+# App-menu entries (Linux): searchable in the app grid and pinnable to the
+# dock. The DeX entry has no terminal, so --notify turns its result and any
+# error into a desktop notification instead of lost output.
+if [[ "$(uname -s)" == Linux ]]; then
+    APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$APPS"
+    cat >"$APPS/awm-tray.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=ADB Wireless Manager
+Comment=Tray icon and menu for wireless Android devices
+Exec="$(command -v python3 || echo /usr/bin/python3)" "$TRAY"
+Terminal=false
+Categories=Utility;
+Icon=phone
+EOF
+    cat >"$APPS/awm-dex.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Samsung DeX (ADB Wireless)
+Comment=Open the phone's DeX desktop in a window
+Exec="$(command -v bash || echo /bin/bash)" "$CLI" dex --notify
+Terminal=false
+Categories=Utility;
+Icon=video-display
+Keywords=dex;desktop;samsung;scrcpy;
+EOF
+    command -v update-desktop-database >/dev/null 2>&1 \
+        && update-desktop-database "$APPS" >/dev/null 2>&1
+    ok "App menu -> ADB Wireless Manager, Samsung DeX (ADB Wireless)"
 fi
 
 if $WITH_WATCH && command -v systemctl >/dev/null 2>&1; then
