@@ -96,7 +96,7 @@ jobs:
           name: dry-run-${{ matrix.name }}
           path: dist/${{ matrix.name }}${{ matrix.ext }}
           if-no-files-found: error
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: github.event_name == 'push'
         with:
           name: release-notes
