@@ -30,7 +30,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QSpinBox, QSystemTrayIcon, QTabWidget,
                              QVBoxLayout, QWidget)
 
-__version__ = "15.3.1"
+__version__ = "15.3.2"
 APP_NAME = "ADB Wireless Manager"
 REPO = "ALSRKAL/adb-wireless-manager"
 REPO_URL = f"https://github.com/{REPO}"
@@ -381,8 +381,60 @@ def suspended_lines():
         return []
 
 
+AVAHI_TYPES = ("_adb-tls-connect._tcp", "_adb-tls-pairing._tcp")
+
+
+def avahi_unescape(name):
+    """avahi-browse -p writes `\\032` (decimal) for a space, `\\.` for a dot."""
+    return re.sub(r"\\(\d{3}|.)",
+                  lambda m: (chr(int(m.group(1))) if m.group(1).isdigit()
+                             else m.group(1)), name)
+
+
+def avahi_to_adb_rows(out):
+    """`avahi-browse -rpt` lines -> the rows `adb mdns services` prints.
+
+    Only resolved (`=`) IPv4 records: an IPv6 link-local address needs a
+    scope id that adb does not accept.
+    """
+    rows, seen = [], set()
+    for line in out.splitlines():
+        f = line.split(";")
+        if len(f) < 9 or f[0] != "=":
+            continue
+        name, stype, addr, port = avahi_unescape(f[3]), f[4], f[7], f[8]
+        if ":" in addr or not port.isdigit():
+            continue
+        row = f"{name}.{stype}\t{addr}:{port}"
+        if row not in seen:
+            seen.add(row)
+            rows.append(row)
+    return "\n".join(rows) + ("\n" if rows else "")
+
+
+def avahi_mdns_services(types=AVAHI_TYPES, timeout=6):
+    if IS_WINDOWS or IS_MACOS or not shutil.which("avahi-browse"):
+        return ""
+    return avahi_to_adb_rows("".join(
+        sh(["avahi-browse", "-rptk", t], timeout) for t in types))
+
+
+def mdns_services(timeout=10, types=AVAHI_TYPES):
+    """What `adb mdns services` would print if adb's mDNS worked.
+
+    Debian's adb is built with the Bonjour backend, which needs an mdnsd
+    that nothing installs, so it lists nothing at all: the phone scanned the
+    QR code and sat on "Pairing device..." forever. avahi already sees every
+    advert on the network, so when adb finds none, ask avahi.
+    """
+    out = sh(["adb", "mdns", "services"], timeout)
+    if "_adb-tls-" in out or "_adb._tcp" in out:
+        return out
+    return avahi_mdns_services(types) or out
+
+
 def mdns_entries():
-    out = sh(["adb", "mdns", "services"], 10)
+    out = mdns_services(10, ("_adb-tls-connect._tcp",))
     entries, seen = [], set()
 
     def add(serial, target):
@@ -406,7 +458,7 @@ def mdns_entries():
 
 
 def mdns_pairing_targets():
-    out = sh(["adb", "mdns", "services"], 10)
+    out = mdns_services(10, ("_adb-tls-pairing._tcp",))
     tg = []
     for line in out.splitlines():
         if "_adb-tls-pairing" not in line:
@@ -441,6 +493,20 @@ def find_pairing_service(out, name):
             rf"\s*{n}(?:\._adb-tls-pairing\._tcp|\s+_adb-tls-pairing\._tcp)"
             r"\.?\s+(\S+:\d+)\s*$", line)
         if m:
+            return m.group(1)
+    return None
+
+
+def stale_pairing_name(out, name):
+    """Another awm-* pairing advert than `name`, or None.
+
+    Our codes are all named awm-...; a phone advertising one that is not the
+    code on screen is still sitting on a code we showed earlier.
+    """
+    for line in out.splitlines():
+        m = re.match(r"\s*(awm-[A-Za-z0-9]+)(?:\._adb-tls-pairing|\s+_adb-tls-"
+                     r"pairing)", line)
+        if m and m.group(1) != name:
             return m.group(1)
     return None
 
@@ -3219,18 +3285,22 @@ class PairDialog(QDialog):
         pwd = pwd or self._scan_pwd
         deadline = time.time() + self.SCAN_SECONDS
         paired_addr = None
+        warned, out = None, ""
+        log(f"qr: waiting for {name} to be scanned")
         while time.time() < deadline:
             if self._stop_scan:
                 return False
-            out = sh(["adb", "mdns", "services"], 6)
+            out = mdns_services(6, ("_adb-tls-pairing._tcp",))
             addr = find_pairing_service(out, name)
             if addr:
+                log(f"qr: {name} scanned, phone at {addr} - pairing")
                 self.scan_status_ready.emit(
                     tr("تم العثور على الهاتف - جارٍ الاقتران...",
                        "Phone found - pairing..."))
                 pout = sh(["adb", "pair", addr, pwd], 25)
                 if "success" not in pout.lower():
                     reason = friendly_pair_error(pout)
+                    log(f"qr: pair failed: {pout.strip()[:200]!r}")
                     self.scan_status_ready.emit(
                         tr(f"فشل الاقتران: {reason}",
                            f"Pairing failed: {reason}"))
@@ -3238,8 +3308,21 @@ class PairDialog(QDialog):
                     return False
                 paired_addr = addr
                 break
+            # a phone stuck on "Pairing device..." from an earlier code
+            # cannot scan this one, and nothing on screen says why
+            stale = stale_pairing_name(out, name)
+            if stale and stale != warned:
+                warned = stale
+                log(f"qr: phone still on an old code ({stale})")
+                self.scan_status_ready.emit(tr(
+                    f"الهاتف ما زال على شاشة اقتران قديمة ({stale}): اضغط "
+                    f"«إلغاء» على الهاتف ثم امسح هذا الرمز",
+                    f"The phone is still on an old pairing screen ({stale}): "
+                    f"tap Cancel on the phone, then scan this code"))
             time.sleep(1)
         if paired_addr is None:
+            log(f"qr: {name} {'cancelled' if self._stop_scan else 'timed out'}"
+                f" (adverts seen: {out.strip()[:200]!r})")
             if not self._stop_scan:
                 self.scan_status_ready.emit(
                     tr("انتهت المهلة - لم يمسح الهاتف الرمز",
@@ -3248,6 +3331,7 @@ class PairDialog(QDialog):
             return False
         ok, msg = self._connect_paired_host(paired_addr,
                                             self.scan_status_ready.emit)
+        log(f"qr: {'connected' if ok else 'connect failed'}: {msg}")
         if not ok:
             self.scan_status_ready.emit(msg)
             self.scan_finished.emit(False)
@@ -3269,7 +3353,7 @@ class PairDialog(QDialog):
         conn_addr = None
         deadline = time.time() + self.CONNECT_WAIT_SECONDS
         while time.time() < deadline and not self._stop_scan:
-            out = sh(["adb", "mdns", "services"], 6)
+            out = mdns_services(6, ("_adb-tls-connect._tcp",))
             conn_addr = find_connect_service_for_host(out, host)
             if conn_addr:
                 break
@@ -4710,6 +4794,11 @@ class Tray(QSystemTrayIcon):
             mdns_raw = sh(["adb", "mdns", "check"], 8).strip()
             mdns_ok = "mdns daemon version" in mdns_raw.lower()
             mdns = mdns_raw or tr("غير مدعوم", "unsupported")
+            if not mdns_ok and not IS_WINDOWS and not IS_MACOS \
+                    and shutil.which("avahi-browse"):
+                mdns_ok = True
+                mdns = tr("عبر avahi (اكتشاف adb نفسه معطّل)",
+                          "via avahi (adb's own discovery is off)")
             online = [r for r in view if r["online"]]
             lines = [
                 f"{tr('النسخة', 'Version')} : v{__version__}",

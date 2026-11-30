@@ -3,6 +3,31 @@
 Every release is listed here, newest first. The section for a version is
 also the text of its GitHub release, so the tray's "What's new" shows it.
 
+## 15.3.2 - 2026-11-30
+
+### Fixed: QR pairing hung on "Pairing device..." on Debian and Ubuntu
+
+- The phone scanned the code and waited forever, because the computer never
+  saw it. Debian's adb (`34.0.4-debian`) is built with a discovery backend
+  that needs a daemon nothing installs, so `adb mdns services` lists nothing.
+  When adb finds no phone, the tray and the CLI now ask avahi, which every
+  desktop already runs. This also brings back automatic discovery of paired
+  phones and the connect step after pairing by code.
+- The readiness check shows "mDNS: via avahi" instead of "unsupported".
+- A phone still on an old "Pairing device..." screen cannot scan a new code.
+  The QR window and `adbconnect.sh qr` now say so: tap Cancel on the phone,
+  then scan.
+- The tray logs every QR step (waiting, phone found, pair, connect), so a
+  failure can be traced.
+- The tests no longer write into the real log file.
+
+### بالعربية
+
+- إصلاح الاقتران بالـ QR الذي كان يعلق على «جارٍ إقران الجهاز» في ديبيان
+  وأوبونتو: adb هناك لا يرى الهواتف على الشبكة، فصار البرنامج يسأل avahi.
+- تنبيه واضح إذا كان الهاتف عالقًا على شاشة اقتران قديمة.
+- سجلّ لكل خطوة في الاقتران بالـ QR.
+
 ## 15.3.1 - 2026-11-30
 
 ### Fixed: what the new screenshots showed

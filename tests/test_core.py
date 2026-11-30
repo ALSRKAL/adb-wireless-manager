@@ -17,6 +17,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import adbtray  # noqa: E402
 
+# mocked runs write log lines too; they must never land in the user's log
+adbtray.LOG_FILE = os.path.join(tempfile.mkdtemp(prefix="awm-test-"),
+                                "adbconnect.log")
+
 
 _qt_app = None
 
@@ -2984,6 +2988,83 @@ mdns_connect_for_host "" {_shq(rows)} || echo NONE
             "192.168.0.50:37555", "NONE", "192.168.0.4:46337", "NONE"])
         self.assertIn('conn=$(mdns_connect_for_host "$host")',
                       _read("scripts", "adbconnect.sh"))
+
+    # what `avahi-browse -rptk` printed on a machine whose Debian adb listed
+    # no mDNS services at all, while a phone sat on "Pairing device..."
+    AVAHI = (
+        "+;wlp3s0;IPv6;awm-963792;_adb-tls-pairing._tcp;local\n"
+        "=;wlp3s0;IPv6;awm-963792;_adb-tls-pairing._tcp;local;"
+        "Android_O9.local;192.168.0.4;44639;\"name=SM-S928U1\"\n"
+        "=;wlp3s0;IPv6;adb-R5CX15D4P7P-tuHpkT;_adb-tls-connect._tcp;local;"
+        "Android_O9.local;192.168.0.4;46337;\"api=37.0\"\n"
+        "=;wlp3s0;IPv6;adb-RZCN8017T9E-UECh2r\\032\\0402\\041;"
+        "_adb-tls-connect._tcp;local;Android.local;192.168.0.2;42945;\n"
+        "=;wlp3s0;IPv6;adb-RZCN8017T9E-UECh2r;_adb-tls-connect._tcp;local;"
+        "Android.local;fe80::1;41853;\n")
+    AVAHI_ROWS = [
+        "awm-963792._adb-tls-pairing._tcp\t192.168.0.4:44639",
+        "adb-R5CX15D4P7P-tuHpkT._adb-tls-connect._tcp\t192.168.0.4:46337",
+        "adb-RZCN8017T9E-UECh2r (2)._adb-tls-connect._tcp\t192.168.0.2:42945"]
+
+    def test_avahi_stands_in_when_adb_mdns_is_blind(self):
+        self.assertEqual(adbtray.avahi_to_adb_rows(self.AVAHI).splitlines(),
+                         self.AVAHI_ROWS)
+        rows = adbtray.avahi_to_adb_rows(self.AVAHI)
+        self.assertEqual(adbtray.find_pairing_service(rows, "awm-963792"),
+                         "192.168.0.4:44639")
+        self.assertEqual(adbtray.find_connect_service_for_host(
+            rows, "192.168.0.4"), "192.168.0.4:46337")
+
+        calls = []
+
+        def fake_sh(cmd, timeout=10):
+            calls.append(cmd[0])
+            if cmd[:3] == ["adb", "mdns", "services"]:
+                return "List of discovered mdns services\n"
+            return self.AVAHI if cmd[0] == "avahi-browse" else ""
+        with mock.patch.object(adbtray, "sh", fake_sh), \
+                mock.patch.object(adbtray, "IS_WINDOWS", False), \
+                mock.patch.object(adbtray, "IS_MACOS", False), \
+                mock.patch.object(adbtray.shutil, "which",
+                                  lambda n: "/usr/bin/" + n):
+            self.assertEqual(adbtray.mdns_pairing_targets(),
+                             ["192.168.0.4:44639"])
+            self.assertIn(("R5CX15D4P7P", "192.168.0.4:46337"),
+                          adbtray.mdns_entries())
+        self.assertIn("avahi-browse", calls)
+
+        # adb that does see the adverts is never second-guessed
+        native = "\tawm-1._adb-tls-pairing._tcp\t10.0.0.5:4000\n"
+        with mock.patch.object(adbtray, "sh",
+                               lambda cmd, timeout=10: native):
+            self.assertEqual(adbtray.mdns_services(), native)
+
+    def test_phone_stuck_on_an_old_code_is_named(self):
+        rows = adbtray.avahi_to_adb_rows(self.AVAHI)
+        self.assertEqual(adbtray.stale_pairing_name(rows, "awm-NEW123"),
+                         "awm-963792")
+        self.assertIsNone(adbtray.stale_pairing_name(rows, "awm-963792"))
+        self.assertIsNone(adbtray.stale_pairing_name(
+            "\tstudio-x._adb-tls-pairing._tcp\t10.0.0.5:4000\n", "awm-1"))
+        script = sh_functions("stale_pairing_name") + f"""
+stale_pairing_name awm-NEW123 {_shq(rows)}; echo
+stale_pairing_name awm-963792 {_shq(rows)} || echo NONE
+"""
+        out = run_bash(script)
+        self.assertEqual(out.stdout.split(), ["awm-963792", "NONE"])
+
+    def test_cli_avahi_fallback(self):
+        script = sh_functions("avahi_to_adb_rows") + f"""
+printf '%s' {_shq(self.AVAHI)} | avahi_to_adb_rows
+"""
+        out = run_bash(script)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.splitlines(), self.AVAHI_ROWS)
+        src = _read("scripts", "adbconnect.sh")
+        self.assertNotIn("$(run_to 8 adb mdns services", src.replace(
+            sh_functions("mdns_rows"), ""))
+        self.assertIn("mdns_rows _adb-tls-pairing._tcp", sh_functions(
+            "pairing_service_for_name"))
 
     def test_cli_qr_pairing_helpers(self):
         rows = ("\tawm-ABC123._adb-tls-pairing._tcp\t192.168.0.50:39999\n"
