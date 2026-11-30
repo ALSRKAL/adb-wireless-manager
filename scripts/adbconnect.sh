@@ -12,7 +12,7 @@
 set -uo pipefail
 IFS=$'\n\t'
 
-readonly VERSION="15.3.1"
+readonly VERSION="15.3.2"
 readonly SCRIPT_NAME="${0##*/}"
 # absolute path, so a detached failover supervisor can re-run this script
 _SP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)
@@ -224,6 +224,7 @@ declare -A T_AR=(
   [qr_show]="على الهاتف: خيارات المطوّر > التصحيح اللاسلكي > «إقران الجهاز برمز QR»، ثم امسح هذا الرمز:"
   [qr_wait]="بانتظار مسح الرمز (حتى %s ثانية، Ctrl+C للإلغاء)..."
   [qr_timeout]="انتهى الوقت ولم يمسح الهاتف الرمز. أعد تشغيل الأمر لرمز جديد."
+  [qr_stale]="الهاتف ما زال على شاشة اقتران قديمة (%s): اضغط «إلغاء» على الهاتف ثم امسح هذا الرمز."
   [qr_no_tool]="لا يمكن رسم رمز QR في الطرفية: ثبّت qrencode (مثلًا: sudo apt install qrencode) أو حزمة بايثون qrcode، أو استخدم: pair"
   [watch]="مراقبة مستمرة كل %s ثانية (Ctrl+C للإيقاف)..."
   [watch_lost]="انقطع %s - إعادة اتصال..."
@@ -326,6 +327,7 @@ declare -A T_EN=(
   [qr_show]="On the phone: Developer options > Wireless debugging > 'Pair device with QR code', then scan this:"
   [qr_wait]="Waiting for the phone to scan (up to %ss, Ctrl+C to cancel)..."
   [qr_timeout]="Time is up and the phone did not scan the code. Run the command again for a new one."
+  [qr_stale]="The phone is still on an old pairing screen (%s): tap Cancel on the phone, then scan this code."
   [qr_no_tool]="Cannot draw a QR code in this terminal: install qrencode (e.g. sudo apt install qrencode) or the Python qrcode package, or use: pair"
   [watch]="Watching every %ss (Ctrl+C to stop)..."
   [watch_lost]="%s dropped - reconnecting..."
@@ -421,8 +423,47 @@ reachable_host() { # network-level pre-check (avoids long adb hangs)
     run_to 3 ping -c1 -W1 "$ip" >/dev/null 2>&1
 }
 
+avahi_to_adb_rows() { # `avahi-browse -rpt` lines -> `adb mdns services` rows
+    # Resolved IPv4 records only: an IPv6 link-local address needs a scope
+    # id adb does not accept. avahi writes \032 (decimal) for a space.
+    awk -F';' '
+        function unesc(s,   o) {
+            o = ""
+            while (s != "") {
+                if (s ~ /^\\[0-9][0-9][0-9]/) {
+                    o = o sprintf("%c", substr(s, 2, 3) + 0); s = substr(s, 5)
+                } else if (s ~ /^\\./) {
+                    o = o substr(s, 2, 1); s = substr(s, 3)
+                } else {
+                    o = o substr(s, 1, 1); s = substr(s, 2)
+                }
+            }
+            return o
+        }
+        $1 == "=" && NF >= 9 && $8 !~ /:/ && $9 ~ /^[0-9]+$/ {
+            row = unesc($4) "." $5 "\t" $8 ":" $9
+            if (!seen[row]++) print row
+        }'
+}
+
+mdns_rows() { # [service-type...] -> what `adb mdns services` would print
+    # Debian's adb is built with the Bonjour backend, which needs an mdnsd
+    # nothing installs, so it lists nothing: the phone scanned the QR code
+    # and sat on "Pairing device..." forever. avahi sees the same adverts.
+    local out t
+    out=$(run_to 8 adb mdns services 2>/dev/null)
+    if [[ "$out" == *_adb-tls-* || "$out" == *_adb._tcp* ]] \
+       || ! have avahi-browse; then
+        printf '%s\n' "$out"; return 0
+    fi
+    (( $# )) || set -- _adb-tls-connect._tcp _adb-tls-pairing._tcp
+    for t in "$@"; do
+        run_to 6 avahi-browse -rptk "$t" 2>/dev/null
+    done | avahi_to_adb_rows
+}
+
 mdns_entries() { # "serial<TAB>ip:port" for each discovered paired device
-    run_to 8 adb mdns services 2>/dev/null | awk '
+    mdns_rows _adb-tls-connect._tcp | awk '
         /_adb-tls-connect/ && !seen[$NF]++ {
             name=$1; s=""
             if (match(name, /adb-[A-Za-z0-9]+-/))
@@ -1774,7 +1815,7 @@ action_pair() { # Android 11+ wireless debugging
     local target="${1:-}" code="${2:-}" svc
     if [[ -z "$target" ]]; then
         log INFO "$(t pair_scan)"
-        svc=$(run_to 8 adb mdns services 2>/dev/null | awk '/_adb-tls-pairing/ {print $NF; exit}')
+        svc=$(mdns_rows _adb-tls-pairing._tcp | awk '/_adb-tls-pairing/ {print $NF; exit}')
         [[ -z "$svc" ]] && { log ERR "$(t pair_none)"; return 1; }
         target="$svc"
         log OK "$(t pair_found "$target")"
@@ -1835,12 +1876,23 @@ pairing_service_for_name() { # name [rows] -> ip:port of that pairing advert
     # phone in pairing mode on the same network is not the one scanning.
     local name="${1:-}" rows="${2:-}"
     [[ -z "$name" ]] && return 1
-    [[ -n "$rows" ]] || rows=$(run_to 8 adb mdns services 2>/dev/null)
+    [[ -n "$rows" ]] || rows=$(mdns_rows _adb-tls-pairing._tcp)
     awk -v n="$name" '
         ($1 == n "._adb-tls-pairing._tcp" ||
          ($1 == n && $2 ~ /^_adb-tls-pairing\./)) && $NF ~ /:[0-9]+$/ {
             print $NF; found = 1; exit }
         END { exit !found }' <<<"$rows"
+}
+
+stale_pairing_name() { # our-name rows -> another awm-* pairing advert
+    # Our own names start with awm-; a phone advertising one that is not
+    # the code on screen is still waiting on a code we showed earlier.
+    awk -v n="$1" '
+        /_adb-tls-pairing/ {
+            split($1, a, "._adb-tls-pairing")
+            if (a[1] ~ /^awm-/ && a[1] != n) { print a[1]; found = 1; exit }
+        }
+        END { exit !found }' <<<"${2:-}"
 }
 
 qr_render() { # text -> a scannable QR in the terminal, best tool available
@@ -1859,7 +1911,7 @@ PY
 }
 
 action_pair_qr() { # Android 11+: scan from the terminal, nothing to type
-    local name pwd svc limit=180 deadline
+    local name pwd svc rows stale="" limit=180 deadline
     name="awm-$(qr_random 6)"
     pwd=$(qr_random 8)
     log INFO "$(t qr_show)"
@@ -1869,7 +1921,14 @@ action_pair_qr() { # Android 11+: scan from the terminal, nothing to type
     log INFO "$(t qr_wait "$limit")"
     deadline=$(( SECONDS + limit ))
     while (( SECONDS < deadline )); do
-        svc=$(pairing_service_for_name "$name") && break
+        rows=$(mdns_rows _adb-tls-pairing._tcp)
+        svc=$(pairing_service_for_name "$name" "$rows") && break
+        # a phone stuck on "Pairing device..." from an earlier code cannot
+        # scan a new one, and nothing on screen says why: say it, once
+        if [[ -z "$stale" ]]; then
+            stale=$(stale_pairing_name "$name" "$rows") \
+                && log WARN "$(t qr_stale "$stale")"
+        fi
         sleep 1
     done
     [[ -z "${svc:-}" ]] && { log ERR "$(t qr_timeout)"; return 1; }
@@ -1948,6 +2007,7 @@ action_doctor() {
     done
     log INFO "adb: $(adbc version 2>/dev/null | head -1)"
     log INFO "mdns : $(run_to 6 adb mdns check 2>&1 | tr -d '\r' | head -1)"
+    have avahi-browse && log INFO "mdns : avahi-browse -> $(command -v avahi-browse) (fallback)"
     log INFO "config: $CONFIG_FILE $( [[ -r $CONFIG_FILE ]] && echo '(loaded)' || echo '(defaults)')"
     log INFO "cache : $CACHE_FILE ($(cache_rows | grep -c . || true) devices)"
     log INFO "known : $(known_devices | grep -c . || true) unique devices"
